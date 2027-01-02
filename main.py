@@ -1,18 +1,23 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-无名者 · 桌宠（Ms. Stranger Desktop Pet）
-========================================
+无名者 · 桌宠（Ms. Stranger Desktop Pet）v2.0
+================================================
 《重返未来：1999》角色「无名者（Ms. Stranger）」同人桌宠，基于 PySide6。
 
-核心功能（全部集成在 DesktopPet 一个类里）：
+核心功能（主体逻辑都在 DesktopPet 一个类里）：
   · 透明无边框、始终置顶的桌面窗口，稳稳站在任务栏上沿
   · 精灵帧动画：待机呼吸 / 自动眨眼 / 左右行走 / 坐着打瞌睡(Zzz) / 受惊 / 开心 / 被拎起
-  · 状态机 AI：待机一阵后会自己散步、偶尔开心一下、长时间没人理就犯困睡觉
-  · 完整鼠标交互：单击戳一戳、双击摸摸头、按住拖拽、松手后受重力落地并弹跳
-  · 对话气泡：按角色口吻随机说话，自动避开屏幕边缘、自动消失
-  · 右键菜单：说句话 / 摸头 / 哄睡与叫醒 / 自由走动开关 / 大小 / 置顶 / 回到屏幕底部 / 关于 / 退出
-  · 系统托盘常驻、滚轮无级缩放、位置与偏好自动记忆（QSettings）
+  · 状态机 AI：待机一阵后会自己散步、偶尔开心一下、长时间没人理就犯困睡觉、偶尔自言自语
+  · 完整鼠标交互：单击戳一戳（连戳会把她戳晕）、双击摸摸头、按住拖拽、松手后受重力落地并弹跳
+  · 拖拽 / 抛掷手感：身体随速度倾斜、落地挤压回弹、扬起灰尘粒子
+  · 待机时身体会转向鼠标；鼠标很久不动后再次移动，她会和你打招呼
+  · 专注计时（番茄钟）：桌面倒计时浮窗，专注结束自动衔接休息
+  · 定时提醒 / 整点报时：到点气泡 + 系统通知，支持添加和管理多条每日提醒
+  · 对话气泡：按角色口吻随机说话，会按早/中/晚/深夜切换问候与闲聊，自动避开屏幕边缘
+  · 右键菜单：说句话 / 摸头 / 哄睡与叫醒 / 专注计时 / 提醒 / 自由走动 / 自言自语 / 鼠标穿透 /
+              大小 / 置顶 / 全屏自动避让 / 回到屏幕底部 / 开机自启 / 关于 / 退出
+  · 系统托盘常驻（穿透模式下从托盘关闭）、滚轮无级缩放、多屏位置与偏好自动记忆（QSettings）
 
 运行方式：
     pip install -r requirements.txt
@@ -21,17 +26,20 @@
 
 from __future__ import annotations
 
+import json
 import math
 import random
 import sys
 import time
+from datetime import date
 from enum import Enum
 from pathlib import Path
 
-from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, QSettings, QSize, Qt, QTimer
+from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, QSettings, Qt, QTime, QTimer
 from PySide6.QtGui import (
     QActionGroup,
     QColor,
+    QCursor,
     QFont,
     QFontMetrics,
     QGuiApplication,
@@ -45,15 +53,28 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QApplication,
+    QDialog,
+    QFrame,
+    QGraphicsDropShadowEffect,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QListWidget,
     QMenu,
     QMessageBox,
+    QPushButton,
+    QSpinBox,
     QSystemTrayIcon,
+    QTimeEdit,
+    QVBoxLayout,
     QWidget,
 )
 
 # ---------------------------------------------------------------------------
 # 常量配置：想微调桌宠的手感，改这里就够了
 # ---------------------------------------------------------------------------
+VERSION = "2.0"
+
 BASE_DIR = Path(__file__).resolve().parent
 ASSET_DIR = BASE_DIR / "assets"
 
@@ -69,6 +90,32 @@ WALK_SPEED = 68.0              # 行走速度（100% 缩放时的像素/秒）�
 SLEEP_AFTER = 45.0             # 多久没人互动就犯困（秒）
 BLINK_TIME = 0.13              # 每次眨眼的时长（秒）
 
+# 连戳彩蛋
+POKE_COMBO_WINDOW = 2.8        # 连续戳的统计窗口（秒）
+POKE_COMBO_COUNT = 4           # 窗口内戳满几次会被戳晕
+DIZZY_TIME = 2.2               # 晕眩持续时间（秒）
+
+# 落地手感
+SQUASH_TIME = 0.24             # 落地挤压回弹的时长（秒）
+
+# 陪伴细节
+IDLE_CHAT_MIN, IDLE_CHAT_MAX = 42.0, 88.0   # 待机时自言自语的时间间隔范围（秒）
+AWAY_AFTER = 180.0             # 鼠标静止多久算“人离开了”（秒）
+CLICK_THROUGH_OPACITY = 0.72   # 鼠标穿透模式下的不透明度，提醒“现在点不到她”
+
+# 专注计时（番茄钟）
+FOCUS_LABEL = {"focus": "专注", "break": "休息"}
+FOCUS_PRESETS = [("开始专注（25 分钟）", "focus", 25), ("开始短休（5 分钟）", "break", 5)]
+BREAK_MINUTES = 5              # 专注结束后自动进入的休息时长（分钟）
+CUSTOM_FOCUS_DEFAULT = 20      # 自定义专注时长的默认值（分钟）
+CUSTOM_FOCUS_MIN, CUSTOM_FOCUS_MAX = 1, 180
+
+# 提醒
+REMINDER_DEFAULT_TEXT = "该起来活动一下啦，喝口水、看看远处吧。"
+HOUR_CHIME_HOURS = range(8, 24)   # 整点报时只在 8:00 ~ 23:00 生效
+
+AUTOSTART_NAME = "MsStrangerDesktopPet"   # 开机自启在注册表 Run 里的值名
+
 # 精灵帧的名字要和 assets/ 下的 PNG 文件名一一对应
 SPRITE_NAMES = (
     "idle_0", "idle_1", "walk_0", "walk_1",
@@ -82,6 +129,30 @@ GREETING_LINES = [
     "这不是我们第一次见面了。请容我重新自我介绍——无名者，很荣幸能成为你桌面上的一员。",
 ]
 
+# 按时间段切换的问候语（启动时随机抽取）
+TIME_GREETINGS = {
+    "morning": [
+        "早上好。新的一天，也请多指教了。",
+        "早安。今天也让我陪着你吧。",
+    ],
+    "noon": [
+        "中午好。记得好好吃饭，别又对着屏幕随便对付过去。",
+        "午安。忙了一上午，稍微歇口气吧。",
+    ],
+    "afternoon": [
+        "下午好。要不要先伸个懒腰，再继续？",
+        "午后最容易犯困……我陪你一起撑住。",
+    ],
+    "evening": [
+        "晚上好。今天辛苦啦，剩下的交给明天也不迟。",
+        "晚上好。忙完手头的事，就早点休息吧。",
+    ],
+    "late_night": [
+        "这么晚还没睡？……那我陪你一会儿，但别熬太久哦。",
+        "夜深了。屏幕的光再亮，也比不上好好睡一觉呢。",
+    ],
+}
+
 TALK_LINES = [
     "这不是我们第一次见面了，但请容我重新自我介绍——无名者，很幸运能成为你箱子里的一员。",
     "名字只是别人唤你的方式；至于你究竟是谁，要由你自己来写。",
@@ -94,6 +165,31 @@ TALK_LINES = [
     "待机的时候也要挺直腰背哦，气质这种东西，是藏不住的。",
 ]
 
+# 按时间段的随口闲聊（待机自言自语时有概率抽到）
+TIME_TALK_LINES = {
+    "morning": [
+        "早上的空气最适合发呆了……你不这么觉得吗？",
+        "新的一天，先喝口水再开始吧。",
+    ],
+    "noon": [
+        "午饭吃了吗？淑女可是很在意按时吃饭的。",
+        "中午晒晒太阳，心情会变好哦。",
+    ],
+    "afternoon": [
+        "下午三点左右最容易犯困——要一起打个盹吗？",
+        "眼睛累了就看看窗外吧，我替你看着桌面。",
+    ],
+    "evening": [
+        "天色暗下来了，今天的你也辛苦了。",
+        "晚上适合慢下来，听首歌也好。",
+    ],
+    "late_night": [
+        "已经很晚了……再忙也要记得睡觉哦。",
+        "熬夜可是淑女的大敌。……好吧，我陪你把这最后一点做完。",
+        "这个时间还亮着屏幕，是在等谁吗？",
+    ],
+}
+
 POKE_LINES = [
     "呀……！淑女可是不经吓的。",
     "这样突然碰一位女士，可不怎么绅士哦。",
@@ -101,6 +197,12 @@ POKE_LINES = [
     "再戳的话……我可要念咒语了。",
     "唔……被你看穿了？",
     "这位先生／小姐，请注意你的手指。",
+]
+
+DIZZY_LINES = [
+    "呜……眼、眼冒金星了……别再戳啦。",
+    "转、转晕了……帽子要掉了啦……",
+    "这位客人，再戳下去我可要记仇了哦……",
 ]
 
 HAPPY_LINES = [
@@ -124,12 +226,43 @@ LAND_LINES = [
     "差点就摔成一地蝴蝶了……",
 ]
 
+# 离开一段时间后，鼠标再次动起来的“欢迎回来”
+BACK_LINES = [
+    "你回来啦。刚才没人在，我还以为被忘记了呢。",
+    "欢迎回来。我可一直在这儿守着呢。",
+    "回来了？那……继续陪你吧。",
+]
+
 SLEEPY_LINE = "呼啊……有点困了，稍微眯一会儿……"
 WAKE_LINES = [
     "唔……我睡着了吗？刚刚梦到好多蝴蝶……",
     "嗯…？我才没有打瞌睡，只是在闭目养神。",
 ]
 WAKE_UP_LINE = "唔…睡了个好觉。"
+
+# 专注计时
+FOCUS_START_LINES = [
+    "好，我替你看着时间。接下来就专心做你的事吧。",
+    "计时开始。这段时间，桌面交给我来守着。",
+]
+BREAK_START_LINES = [
+    "时间到——辛苦了，休息一下眼睛吧。",
+    "专注结束。起来活动两步，喝口水吧。",
+]
+BREAK_DONE_LINES = [
+    "休息结束啦，状态回满了吗？",
+    "好了，休息时间到。我们继续吧。",
+]
+FOCUS_STOP_LINES = [
+    "好，那就不计时了。按你的节奏来。",
+]
+
+HOUR_CHIME_TAILS = [
+    "起来走两步，看看远处吧。",
+    "喝口水，别让淑女担心你。",
+    "时间过得真快呢。",
+    "活动一下肩颈吧。",
+]
 
 # 右键菜单的统一样式（浅色圆角卡片 + 深蓝高亮）
 MENU_QSS = """
@@ -150,6 +283,46 @@ QMenu::separator { height: 1px; background: #d9e1f2; margin: 5px 10px; }
 QMenu::indicator { width: 14px; height: 14px; }
 """
 
+# 卡片式对话框（关于 / 提醒 / 自定义时长）的统一样式
+CARD_QSS = """
+QFrame#petCard {
+    background-color: #ffffff;
+    border: 1px solid #2a3d66;
+    border-radius: 12px;
+}
+QLabel { color: #1f2d4d; background: transparent; }
+QLabel#cardQuote { color: #4a5b80; }
+QLabel#cardMuted { color: #8a97b0; }
+QTimeEdit, QLineEdit, QSpinBox, QListWidget {
+    background-color: #f6f8fd;
+    border: 1px solid #c9d6f2;
+    border-radius: 6px;
+    padding: 5px 8px;
+    color: #1f2d4d;
+    selection-background-color: #cddcf8;
+    selection-color: #1f2d4d;
+}
+QListWidget { padding: 2px; outline: 0; }
+QListWidget::item { padding: 5px 4px; border-radius: 4px; }
+QListWidget::item:selected { background-color: #e6edfb; color: #1f2d4d; }
+QPushButton {
+    background-color: #2a3d66;
+    color: #ffffff;
+    border: none;
+    border-radius: 6px;
+    padding: 7px 18px;
+}
+QPushButton:hover { background-color: #3a528a; }
+QPushButton:pressed { background-color: #22314f; }
+QPushButton:disabled { background-color: #c3cde0; }
+QPushButton#ghostBtn {
+    background-color: #eef2fb;
+    color: #2a3d66;
+}
+QPushButton#ghostBtn:hover { background-color: #e0e8f8; }
+QPushButton#ghostBtn:disabled { background-color: #f4f6fb; color: #aab4c8; }
+"""
+
 
 def ui_font(px: int, bold: bool = False) -> QFont:
     """返回一个在各平台都能显示中文的字体（按优先级回退）。"""
@@ -164,6 +337,144 @@ def ui_font(px: int, bold: bool = False) -> QFont:
     return f
 
 
+def _star_path(cx: float, cy: float, r_out: float, r_in: float, rot: float = 0.0) -> QPainterPath:
+    """生成一个五角星路径（用于晕眩时绕头转的小星星）。"""
+    path = QPainterPath()
+    for i in range(10):
+        ang = rot + i * math.pi / 5.0 - math.pi / 2.0
+        r = r_out if i % 2 == 0 else r_in
+        pt = QPointF(cx + r * math.cos(ang), cy + r * math.sin(ang))
+        if i == 0:
+            path.moveTo(pt)
+        else:
+            path.lineTo(pt)
+    path.closeSubpath()
+    return path
+
+
+def _autostart_command() -> str:
+    """开机自启命令：打包成 exe 后直接指向 exe；源码运行时用 pythonw 启动 main.py。"""
+    if getattr(sys, "frozen", False):
+        return f'"{sys.executable}"'
+    exe = Path(sys.executable)
+    pyw = exe.with_name("pythonw.exe")
+    interpreter = pyw if pyw.exists() else exe
+    return f'"{interpreter}" "{Path(__file__).resolve()}"'
+
+
+def windows_autostart_enabled() -> bool:
+    """读取当前是否已设置开机自启（仅 Windows）。"""
+    if sys.platform != "win32":
+        return False
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run") as key:
+            value, _ = winreg.QueryValueEx(key, AUTOSTART_NAME)
+            return bool(value)
+    except OSError:
+        return False
+
+
+def set_windows_autostart(enabled: bool) -> bool:
+    """写入 / 删除开机自启注册表项（仅 Windows），返回是否成功。"""
+    if sys.platform != "win32":
+        return False
+    try:
+        import winreg
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\Run",
+            0,
+            winreg.KEY_SET_VALUE,
+        ) as key:
+            if enabled:
+                winreg.SetValueEx(key, AUTOSTART_NAME, 0, winreg.REG_SZ, _autostart_command())
+            else:
+                try:
+                    winreg.DeleteValue(key, AUTOSTART_NAME)
+                except FileNotFoundError:
+                    pass
+        return True
+    except OSError:
+        return False
+
+
+class FullscreenWatcher:
+    """检测当前前台窗口是否盖住了整个屏幕（仅 Windows 实现，其他平台恒返回 False）。"""
+
+    def __init__(self) -> None:
+        self._ok = False
+        if sys.platform != "win32":
+            return
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            class _MONITORINFO(ctypes.Structure):
+                _fields_ = [
+                    ("cbSize", wintypes.DWORD),
+                    ("rcMonitor", wintypes.RECT),
+                    ("rcWork", wintypes.RECT),
+                    ("dwFlags", wintypes.DWORD),
+                ]
+
+            u32 = ctypes.WinDLL("user32", use_last_error=True)
+            u32.GetForegroundWindow.restype = wintypes.HWND
+            u32.GetForegroundWindow.argtypes = []
+            u32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+            u32.GetClassNameW.restype = ctypes.c_int
+            u32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+            u32.GetWindowLongW.restype = wintypes.LONG
+            u32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+            u32.GetWindowRect.restype = wintypes.BOOL
+            u32.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
+            u32.MonitorFromWindow.restype = wintypes.HANDLE
+            u32.GetMonitorInfoW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_MONITORINFO)]
+            u32.GetMonitorInfoW.restype = wintypes.BOOL
+
+            self._ct = ctypes
+            self._wt = wintypes
+            self._MI = _MONITORINFO
+            self._u32 = u32
+            self._ok = True
+        except Exception:
+            self._ok = False
+
+    def is_fullscreen(self, exclude: set[int] | None = None) -> bool:
+        if not self._ok:
+            return False
+        try:
+            hwnd = self._u32.GetForegroundWindow()
+            if not hwnd or (exclude and int(hwnd) in exclude):
+                return False
+            # 桌面 / 任务栏不算“全屏应用”
+            buf = self._ct.create_unicode_buffer(64)
+            self._u32.GetClassNameW(hwnd, buf, 64)
+            if buf.value in ("Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"):
+                return False
+            # 最大化窗口（带边框、会略微超出屏幕）不算全屏
+            style = self._u32.GetWindowLongW(hwnd, -16)       # GWL_STYLE
+            if style & 0x01000000:                            # WS_MAXIMIZE
+                return False
+            rect = self._wt.RECT()
+            if not self._u32.GetWindowRect(hwnd, self._ct.byref(rect)):
+                return False
+            hmon = self._u32.MonitorFromWindow(hwnd, 2)       # MONITOR_DEFAULTTONEAREST
+            if not hmon:
+                return False
+            mi = self._MI()
+            mi.cbSize = self._ct.sizeof(self._MI)
+            if not self._u32.GetMonitorInfoW(hmon, self._ct.byref(mi)):
+                return False
+            # 只有矩形与整块显示器完全吻合（误差 4px 内）才算全屏：
+            # 真正全屏（游戏 / F11 视频）的窗口正好铺满显示器，最大化窗口则会越界或留出任务栏
+            m = mi.rcMonitor
+            return (abs(rect.left - m.left) <= 4 and abs(rect.top - m.top) <= 4
+                    and abs(rect.right - m.right) <= 4 and abs(rect.bottom - m.bottom) <= 4)
+        except Exception:
+            return False
+
+
 # ---------------------------------------------------------------------------
 # 状态枚举：桌宠的一切行为都由当前状态驱动
 # ---------------------------------------------------------------------------
@@ -175,6 +486,7 @@ class State(Enum):
     SLEEP = "sleep"          # 坐在地上打瞌睡
     SURPRISED = "surprised"  # 被戳到受惊
     HAPPY = "happy"          # 被摸头开心
+    DIZZY = "dizzy"          # 被连续戳晕了（转圈冒金星）
 
 
 # ---------------------------------------------------------------------------
@@ -291,7 +603,289 @@ class SpeechBubble(QWidget):
 
 
 # ---------------------------------------------------------------------------
-# 桌宠本体：一个类管完窗口、动画、状态机、物理、交互、托盘、设置
+# 专注计时浮窗：显示在头顶的小胶囊，鼠标完全穿透
+# ---------------------------------------------------------------------------
+class TimerChip(QWidget):
+    """专注 / 休息倒计时的小浮窗：胶囊底 + 底部进度金线。"""
+
+    def __init__(self) -> None:
+        super().__init__(
+            None,
+            Qt.FramelessWindowHint | Qt.Tool | Qt.WindowStaysOnTopHint
+            | Qt.WindowTransparentForInput | Qt.WindowDoesNotAcceptFocus,
+        )
+        self.setAttribute(Qt.WA_TranslucentBackground)
+        self.setAttribute(Qt.WA_ShowWithoutActivating)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self._text = ""
+        self._elapsed_ratio = 0.0
+        self._font = ui_font(13, bold=True)
+        self._h = 32
+        self._w = 120
+        self.resize(self._w, self._h)
+
+    def set_status(self, text: str, elapsed_ratio: float) -> None:
+        """更新文字和进度（elapsed_ratio: 0~1，已过去的时间占比）。"""
+        self._elapsed_ratio = max(0.0, min(1.0, elapsed_ratio))
+        if text != self._text:
+            self._text = text
+            fm = QFontMetrics(self._font)
+            self._w = max(104, fm.horizontalAdvance(text) + 32)
+            self.resize(self._w, self._h)
+        self.update()
+
+    def paintEvent(self, _event) -> None:
+        if not self._text:
+            return
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        w, h = self.width(), self.height()
+        pill = QRectF(0.5, 0.5, w - 1, h - 1)
+        p.setPen(QPen(QColor(255, 255, 255, 60), 1.0))
+        p.setBrush(QColor(31, 46, 79, 238))
+        p.drawRoundedRect(pill, (h - 1) / 2, (h - 1) / 2)
+
+        # 进度条：贴着胶囊底部的一条细金线
+        bar_x, bar_y, bar_w = 12.0, h - 8.0, w - 24.0
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(255, 255, 255, 42))
+        p.drawRoundedRect(QRectF(bar_x, bar_y, bar_w, 3.0), 1.5, 1.5)
+        p.setBrush(QColor(242, 193, 78, 255))
+        p.drawRoundedRect(QRectF(bar_x, bar_y, max(3.0, bar_w * self._elapsed_ratio), 3.0), 1.5, 1.5)
+
+        p.setPen(QColor(255, 255, 255))
+        p.setFont(self._font)
+        p.drawText(QRectF(0, -1, w, h - 4), Qt.AlignCenter, self._text)
+        p.end()
+
+
+# ---------------------------------------------------------------------------
+# 卡片式对话框：关于 / 添加提醒 / 管理提醒 / 自定义专注时长
+# ---------------------------------------------------------------------------
+class CardDialog(QDialog):
+    """统一样式的圆角卡片对话框基类（无边框 + 投影 + 屏幕居中）。"""
+
+    def __init__(self, title: str) -> None:
+        super().__init__(None)
+        self.setWindowTitle(title)
+        self.setWindowFlags(Qt.Dialog | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setModal(True)
+        self.setStyleSheet(CARD_QSS)
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(16, 16, 16, 16)
+        card = QFrame()
+        card.setObjectName("petCard")
+        outer.addWidget(card)
+
+        shadow = QGraphicsDropShadowEffect(card)
+        shadow.setBlurRadius(26)
+        shadow.setOffset(0, 6)
+        shadow.setColor(QColor(20, 32, 58, 95))
+        card.setGraphicsEffect(shadow)
+
+        self.body = QVBoxLayout(card)
+        self.body.setContentsMargins(22, 18, 22, 18)
+        self.body.setSpacing(10)
+
+        title_lbl = QLabel(title)
+        title_lbl.setFont(ui_font(17, bold=True))
+        self.body.addWidget(title_lbl)
+
+    def add_hint(self, text: str) -> QLabel:
+        lbl = QLabel(text)
+        lbl.setWordWrap(True)
+        lbl.setFont(ui_font(12))
+        lbl.setObjectName("cardMuted")
+        self.body.addWidget(lbl)
+        return lbl
+
+    def add_buttons(self, ok_text: str = "确定", cancel_text: str | None = "取消") -> QPushButton:
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        row.addStretch(1)
+        if cancel_text:
+            cancel = QPushButton(cancel_text)
+            cancel.setObjectName("ghostBtn")
+            cancel.setFont(ui_font(13))
+            cancel.setCursor(Qt.PointingHandCursor)
+            cancel.clicked.connect(self.reject)
+            row.addWidget(cancel)
+        ok = QPushButton(ok_text)
+        ok.setFont(ui_font(13, bold=True))
+        ok.setCursor(Qt.PointingHandCursor)
+        ok.setDefault(True)
+        ok.clicked.connect(self.accept)
+        row.addWidget(ok)
+        self.body.addLayout(row)
+        return ok
+
+    def showEvent(self, e) -> None:
+        super().showEvent(e)
+        self.adjustSize()
+        scr = QGuiApplication.screenAt(QCursor.pos()) or QGuiApplication.primaryScreen()
+        ag = scr.availableGeometry()
+        self.move(ag.center().x() - self.width() // 2, ag.center().y() - self.height() // 2)
+
+
+class AboutDialog(CardDialog):
+    """关于窗口：介绍 + 操作说明 + 陪伴统计 + 版权声明。"""
+
+    def __init__(self, stats_lines: list[str]) -> None:
+        super().__init__("无名者 · 桌宠")
+        self.setFixedWidth(460)
+
+        quote = QLabel("“这不是我们第一次见面了，但请容我重新自我介绍——无名者。”")
+        quote.setWordWrap(True)
+        quote.setFont(ui_font(13))
+        quote.setObjectName("cardQuote")
+        self.body.addWidget(quote)
+
+        ver = QLabel(f"Ms. Stranger Desktop Pet · v{VERSION}")
+        ver.setFont(ui_font(12))
+        ver.setObjectName("cardMuted")
+        self.body.addWidget(ver)
+
+        tips = QLabel(
+            "· 左键单击：戳一戳　　· 左键双击：摸摸头\n"
+            "· 按住拖动：拎起来晃　· 滚轮：缩放大小\n"
+            "· 右键：更多功能　　　· 托盘图标：显示 / 隐藏\n"
+            "· 连戳四下会把她戳晕，记得见好就收。"
+        )
+        tips.setFont(ui_font(13))
+        tips.setWordWrap(True)
+        self.body.addWidget(tips)
+
+        stats = QLabel("\n".join(stats_lines))
+        stats.setFont(ui_font(12, bold=True))
+        stats.setObjectName("cardQuote")
+        stats.setWordWrap(True)
+        self.body.addWidget(stats)
+
+        credit = QLabel(
+            "本作为《重返未来：1999》角色「无名者」的非商业同人二创，\n"
+            "角色与设定版权归原作权利方所有，请勿商用。"
+        )
+        credit.setFont(ui_font(11))
+        credit.setObjectName("cardMuted")
+        credit.setWordWrap(True)
+        self.body.addWidget(credit)
+
+        self.add_buttons("好的", cancel_text=None)
+
+
+class AddReminderDialog(CardDialog):
+    """添加一条每日定时提醒。"""
+
+    def __init__(self) -> None:
+        super().__init__("添加定时提醒")
+        self.setFixedWidth(430)
+
+        row = QHBoxLayout()
+        row.setSpacing(10)
+        self.time_edit = QTimeEdit()
+        self.time_edit.setDisplayFormat("HH:mm")
+        self.time_edit.setFont(ui_font(14, bold=True))
+        self.time_edit.setFixedWidth(96)
+        self.time_edit.setTime(QTime.currentTime().addSecs(600))   # 默认十分钟后
+        row.addWidget(self.time_edit)
+
+        self.text_edit = QLineEdit()
+        self.text_edit.setFont(ui_font(13))
+        self.text_edit.setPlaceholderText(REMINDER_DEFAULT_TEXT)
+        self.text_edit.setMaxLength(60)
+        row.addWidget(self.text_edit, 1)
+        self.body.addLayout(row)
+
+        self.add_hint("每天到这个时间，她会在桌面上提醒你，并同时发一条系统通知。")
+        self.add_buttons("添加")
+        self.text_edit.setFocus()
+
+    def values(self) -> tuple[str, str]:
+        t = self.time_edit.time()
+        text = self.text_edit.text().strip() or REMINDER_DEFAULT_TEXT
+        return f"{t.hour():02d}:{t.minute():02d}", text
+
+
+class ManageRemindersDialog(CardDialog):
+    """查看并删除已有的定时提醒。"""
+
+    def __init__(self, reminders: list[dict]) -> None:
+        super().__init__("管理定时提醒")
+        self.setFixedWidth(450)
+        self._items = [dict(r) for r in reminders]
+
+        self.list_widget = QListWidget()
+        self.list_widget.setFont(ui_font(13))
+        self.list_widget.setMinimumHeight(120)
+        self.list_widget.setMaximumHeight(220)
+        self.body.addWidget(self.list_widget)
+
+        self.empty_lbl = self.add_hint("还没有定时提醒。可以在右键菜单「提醒 → 添加定时提醒…」里新建。")
+
+        row = QHBoxLayout()
+        self.del_btn = QPushButton("删除所选")
+        self.del_btn.setObjectName("ghostBtn")
+        self.del_btn.setFont(ui_font(13))
+        self.del_btn.setCursor(Qt.PointingHandCursor)
+        self.del_btn.clicked.connect(self._delete_selected)
+        row.addWidget(self.del_btn)
+        row.addStretch(1)
+        self.body.addLayout(row)
+
+        self.add_buttons("关闭", cancel_text=None)
+        self._refresh()
+
+    def _refresh(self) -> None:
+        self.list_widget.clear()
+        for r in self._items:
+            self.list_widget.addItem(f"  {r['time']}    {r['text']}")
+        has_items = bool(self._items)
+        self.list_widget.setVisible(has_items)
+        self.empty_lbl.setVisible(not has_items)
+        self.del_btn.setEnabled(has_items)
+
+    def _delete_selected(self) -> None:
+        row = self.list_widget.currentRow()
+        if 0 <= row < len(self._items):
+            del self._items[row]
+            self._refresh()
+
+    def reminders(self) -> list[dict]:
+        return self._items
+
+
+class FocusDurationDialog(CardDialog):
+    """自定义专注时长（分钟）。"""
+
+    def __init__(self, default_minutes: int) -> None:
+        super().__init__("自定义专注时长")
+        self.setFixedWidth(380)
+
+        row = QHBoxLayout()
+        row.setSpacing(10)
+        lbl = QLabel("专注")
+        lbl.setFont(ui_font(14))
+        row.addWidget(lbl)
+        self.spin = QSpinBox()
+        self.spin.setRange(CUSTOM_FOCUS_MIN, CUSTOM_FOCUS_MAX)
+        self.spin.setValue(default_minutes)
+        self.spin.setSuffix(" 分钟")
+        self.spin.setFont(ui_font(14, bold=True))
+        self.spin.setAlignment(Qt.AlignCenter)
+        row.addWidget(self.spin, 1)
+        self.body.addLayout(row)
+
+        self.add_hint("专注结束后会自动开始 5 分钟休息；休息结束后她会提醒你。")
+        self.add_buttons("开始专注")
+
+    def minutes(self) -> int:
+        return int(self.spin.value())
+
+
+# ---------------------------------------------------------------------------
+# 桌宠本体：一个类管完窗口、动画、状态机、物理、交互、专注、提醒、托盘、设置
 # ---------------------------------------------------------------------------
 class DesktopPet(QWidget):
 
@@ -303,7 +897,19 @@ class DesktopPet(QWidget):
         self.scale: float = self._load_float("scale", 1.0, MIN_SCALE, MAX_SCALE)
         self.topmost: bool = self._load_bool("topmost", True)
         self.auto_walk: bool = self._load_bool("auto_walk", True)
+        self.click_through: bool = self._load_bool("click_through", False)
+        self.idle_chat: bool = self._load_bool("idle_chat", True)
+        self.auto_hide_fs: bool = self._load_bool("auto_hide_fs", True)
+        self.hour_chime: bool = self._load_bool("hour_chime", False)
+        self.reminders: list[dict] = self._load_reminders()
+        self.first_use: str = self._load_first_use()
+        self.stat_poke: int = self._load_int("stat_poke", 0)
+        self.stat_pet: int = self._load_int("stat_pet", 0)
+        self.stat_drag: int = self._load_int("stat_drag", 0)
+        self.stat_focus: int = self._load_int("stat_focus", 0)
         self._quitting = False
+        self._user_hidden = False      # 用户主动隐藏（托盘 / 关闭窗口）
+        self._auto_hidden = False      # 因全屏应用而暂时避让
 
         # ---------- 2. 准备窗口：透明、无边框、置顶、不进任务栏、不抢焦点 ----------
         self._apply_window_flags()
@@ -311,8 +917,9 @@ class DesktopPet(QWidget):
         self.setAttribute(Qt.WA_ShowWithoutActivating, True)
         self.setAttribute(Qt.WA_MacAlwaysShowToolWindow, True)
         self.setWindowTitle("无名者 · 桌宠")
-        self.setCursor(Qt.PointingHandCursor)
+        self.setCursor(Qt.ArrowCursor if self.click_through else Qt.PointingHandCursor)
         self.setWindowIcon(QIcon(str(ASSET_DIR / "tray_icon.png")))
+        self.setWindowOpacity(CLICK_THROUGH_OPACITY if self.click_through else 1.0)
 
         # ---------- 3. 加载精灵帧并按当前缩放生成显示尺寸 ----------
         self._raw: dict[str, QPixmap] = {}
@@ -336,6 +943,7 @@ class DesktopPet(QWidget):
         self.blink_left = 0.0                            # 本次眨眼剩余时间
         self.walk_left = 0.0                             # 本次散步剩余时间
         self.sleep_left = 0.0                            # 本次打盹剩余时间
+
         # 拖拽 / 物理相关
         self.vx = 0.0
         self.vy = 0.0
@@ -354,9 +962,45 @@ class DesktopPet(QWidget):
         self._click_timer.setSingleShot(True)
         self._click_timer.timeout.connect(self._on_click)
 
-        # ---------- 5. 气泡、初始位置、主循环定时器 ----------
+        # 交互手感：倾斜 / 落地挤压 / 灰尘粒子
+        self.tilt = 0.0
+        self._drag_vx = 0.0
+        self._last_move_t = 0.0
+        self._last_gx = 0.0
+        self._squash_t = 0.0
+        self._squash_amp = 0.0
+        self._particles: list[dict] = []
+
+        # 连戳彩蛋
+        self._poke_times: list[float] = []
+
+        # 面向鼠标
+        self._face_left = False
+
+        # 鼠标活动 / “离开又回来”
+        self._last_cursor = QCursor.pos()
+        self._cursor_idle = 0.0
+        self._away = False
+
+        # 自言自语
+        self._next_chat = random.uniform(IDLE_CHAT_MIN, IDLE_CHAT_MAX)
+
+        # 专注计时
+        self.focus_mode: str | None = None   # "focus" / "break" / None
+        self.focus_left = 0.0
+        self.focus_total = 0.0
+
+        # 时钟：上一次检查到的分钟（避免同一分钟重复触发）
+        self._last_minute = time.strftime("%H:%M")
+
+        # 全屏自动避让
+        self._fs_watcher = FullscreenWatcher()
+        self._fs_poll_t = 0.0
+
+        # ---------- 5. 气泡、专注浮窗、初始位置、主循环定时器 ----------
         self.resize(self.frames["idle_0"].width(), self.frames["idle_0"].height())
         self.bubble = SpeechBubble()
+        self.chip = TimerChip()
         self._place_initially()
         self._last_time = time.perf_counter()
         self.timer = QTimer(self)
@@ -365,20 +1009,28 @@ class DesktopPet(QWidget):
 
         # ---------- 6. 系统托盘（可用才创建） ----------
         self.tray: QSystemTrayIcon | None = None
+        self._tray_menu: QMenu | None = None
+        self._last_tip = ""
         self._setup_tray()
 
-        # 打个招呼
-        QTimer.singleShot(700, lambda: self.say(random.choice(GREETING_LINES), force=True))
+        # 打个招呼（会按当前时间段挑一句）
+        QTimer.singleShot(700, lambda: self.say(self._greeting_for_now(), force=True))
 
     # =====================================================================
     # 一、窗口与几何
     # =====================================================================
     def _apply_window_flags(self) -> None:
-        """透明无边框 + 工具窗口（不进任务栏）+ 不抢焦点 +（可选）始终置顶。"""
+        """透明无边框 + 工具窗口（不进任务栏）+ 不抢焦点 +（可选）置顶 / 鼠标穿透。"""
         flags = Qt.FramelessWindowHint | Qt.Tool | Qt.WindowDoesNotAcceptFocus
         if self.topmost:
             flags |= Qt.WindowStaysOnTopHint
+        if self.click_through:
+            flags |= Qt.WindowTransparentForInput
         self.setWindowFlags(flags)
+
+    def _sync_opacity(self) -> None:
+        """鼠标穿透时把整体放淡一点，提醒用户“她现在点不到”。"""
+        self.setWindowOpacity(CLICK_THROUGH_OPACITY if self.click_through else 1.0)
 
     def _rebuild_pixmaps(self) -> None:
         """按 基础比例 × 用户缩放 重新生成所有帧的显示版本，并预先翻转好朝左的帧。"""
@@ -410,11 +1062,20 @@ class DesktopPet(QWidget):
         return max(ag.left(), min(int(x), ag.right() - self.width() + 1))
 
     def _place_initially(self) -> None:
-        """恢复上次的位置；没有记录就放在主屏底部正中间。"""
+        """恢复上次的位置（记得住上次在哪块屏幕）；没有记录就放在主屏底部正中间。"""
         scr = QGuiApplication.primaryScreen()
+        saved_screen = str(self.settings.value("screen", "") or "")
+        if saved_screen:
+            for s in QGuiApplication.screens():
+                if s.name() == saved_screen:
+                    scr = s
+                    break
         ag = scr.availableGeometry()
         saved_x = self.settings.value("pos_x", None)
-        x = int(saved_x) if saved_x is not None else ag.center().x() - self.width() // 2
+        try:
+            x = int(saved_x) if saved_x is not None else ag.center().x() - self.width() // 2
+        except (TypeError, ValueError):
+            x = ag.center().x() - self.width() // 2
         x = max(ag.left(), min(x, ag.right() - self.width() + 1))
         self.move(x, ag.bottom() - self.height() + 1)
 
@@ -443,31 +1104,63 @@ class DesktopPet(QWidget):
     def _wake_up(self) -> None:
         """把睡着的她叫醒。"""
         self.quiet_t = 0.0
+        self._reset_chat_timer()
         self._set_state(State.SURPRISED)
         self.say(random.choice(WAKE_LINES))
+
+    def _go_to_sleep(self) -> None:
+        """菜单里的“哄她睡一会儿”。"""
+        self.quiet_t = SLEEP_AFTER + 1.0
+        self._set_state(State.SLEEP)
 
     def _on_click(self) -> None:
         """左键单击（延迟 0.2s 执行，好给双击留出判断时间）。"""
         self._pending_click = False
+        if self.state is State.DIZZY:
+            return
         if self.state is State.SLEEP:
+            self.stat_poke += 1
+            self._save_settings()
             self._wake_up()
             return
         if self.state in (State.DRAG, State.FALL):
             return
         self.quiet_t = 0.0
+        self._reset_chat_timer()
+        self.stat_poke += 1
+        self._save_settings()
+
+        # 连戳计数：窗口期内戳满 POKE_COMBO_COUNT 次 → 晕眩彩蛋
+        now = time.perf_counter()
+        self._poke_times = [t for t in self._poke_times if now - t <= POKE_COMBO_WINDOW]
+        self._poke_times.append(now)
+        if len(self._poke_times) >= POKE_COMBO_COUNT:
+            self._trigger_dizzy()
+            return
+
         self._set_state(State.SURPRISED)
         self.say(random.choice(POKE_LINES))
+
+    def _trigger_dizzy(self) -> None:
+        """连戳触发：原地摇晃冒金星，暂时不理人。"""
+        self.quiet_t = 0.0
+        self._poke_times.clear()
+        self._set_state(State.DIZZY)
+        self.say(random.choice(DIZZY_LINES), force=True)
 
     def _on_pet(self) -> None:
         """双击 = 摸摸头。"""
         if self.state in (State.DRAG, State.FALL):
             return
         self.quiet_t = 0.0
+        self._reset_chat_timer()
+        self.stat_pet += 1
+        self._save_settings()
         self._set_state(State.HAPPY)
         self.say(random.choice(HAPPY_LINES))
 
     # =====================================================================
-    # 三、主循环：每个 tick 根据状态推进动画与物理
+    # 三、主循环：每个 tick 根据状态推进动画、物理、计时与提醒
     # =====================================================================
     def _tick(self) -> None:
         now = time.perf_counter()
@@ -477,6 +1170,10 @@ class DesktopPet(QWidget):
         self.anim_t += dt
         if self.state not in (State.DRAG, State.FALL):
             self.quiet_t += dt
+
+        self._tick_focus(dt)
+        self._observe_cursor(dt)
+        self._check_clock()
 
         st = self.state
         if st is State.IDLE:
@@ -495,13 +1192,21 @@ class DesktopPet(QWidget):
         elif st is State.HAPPY:
             if self.state_t >= 1.9:
                 self._set_state(State.IDLE)
+        elif st is State.DIZZY:
+            if self.state_t >= DIZZY_TIME:
+                self._set_state(State.IDLE)
         elif st is State.FALL:
             self._tick_fall(dt)
         # DRAG 状态的位移由鼠标事件直接驱动，这里不需要做什么
 
+        self._tick_fx(dt)
+        self._tick_fullscreen(dt)
+
         self.update()                                    # 触发重绘
         if self.bubble.isVisible():
             self.bubble.anchor_to(self)                  # 气泡跟着桌宠走
+        self._sync_overlays()
+        self._update_tray_tooltip()
 
     def _tick_idle(self, dt: float) -> None:
         # 眨眼：先等一会儿（blink_t 倒数），然后闭眼 BLINK_TIME 秒
@@ -517,6 +1222,14 @@ class DesktopPet(QWidget):
         gy = self._ground_top()
         if self.y() != gy:
             self.move(self.x(), gy)
+
+        # 偶尔自言自语（专注计时期间保持安静，不打扰你）
+        if self.idle_chat and self.focus_mode != "focus":
+            self._next_chat -= dt
+            if self._next_chat <= 0:
+                self._reset_chat_timer()
+                if not self.bubble.isVisible():
+                    self.say(self._pick_talk())
 
         # “做决定”倒计时：散步 / 开心 / 发呆 / 犯困
         self.next_decision -= dt
@@ -544,6 +1257,7 @@ class DesktopPet(QWidget):
             x, self.direction = ag.right() - self.width() + 1, -1
         self.move(int(x), self._ground_top())
         if self.walk_left <= 0:
+            self._face_left = self.direction < 0
             self._set_state(State.IDLE)
 
     def _tick_fall(self, dt: float) -> None:
@@ -560,33 +1274,346 @@ class DesktopPet(QWidget):
         ground = ag.bottom() - self.height() + 1
         if self.fy >= ground:
             self.fy = float(ground)
+            impact = self.vy
             if self.vy > 620.0 * max(0.8, self.scale):   # 摔得够重 → 弹一下再落地
+                self._trigger_squash(impact * 0.72)
                 self.vy = -self.vy * 0.33
                 self.vx *= 0.5
             else:                                        # 稳稳落地
                 self.move(int(self.fx), int(self.fy))
+                self._trigger_squash(impact)
+                self._spawn_dust(impact)
                 self._set_state(State.IDLE)
+                self._reset_chat_timer()
+                self._save_settings()
                 if self._fall_height > 110.0 * self.scale:   # 被拎得够高才吐槽一句
                     self.say(random.choice(LAND_LINES))
                 return
         self.move(int(self.fx), int(self.fy))
 
     # =====================================================================
-    # 四、绘制：当前帧 + 程序化的“小动作”（呼吸、颠步、弹跳、抖动、Zzz）
+    # 四、交互手感：倾斜 / 落地挤压 / 灰尘粒子 / 面向鼠标
     # =====================================================================
+    def _tick_fx(self, dt: float) -> None:
+        # 拖拽 / 下落时身体随水平速度倾斜（像被拎着、被抛出去一样）
+        if self.state is State.DRAG:
+            # 拎着不动时速度自然衰减，身体慢慢摆正
+            if time.perf_counter() - self._last_move_t > 0.08:
+                self._drag_vx *= math.exp(-dt / 0.35)
+            target = max(-15.0, min(15.0, self._drag_vx * 0.011))
+        elif self.state is State.FALL:
+            target = max(-18.0, min(18.0, self.vx * 0.010))
+        else:
+            target = 0.0
+        self.tilt += (target - self.tilt) * min(1.0, dt * 14.0)
+        if abs(self.tilt) < 0.02:
+            self.tilt = 0.0
+
+        # 落地挤压回弹
+        if self._squash_t > 0.0:
+            self._squash_t = max(0.0, self._squash_t - dt)
+
+        # 灰尘粒子
+        if self._particles:
+            alive = []
+            for pt in self._particles:
+                pt["age"] += dt
+                if pt["age"] >= pt["life"]:
+                    continue
+                pt["x"] += pt["vx"] * dt
+                pt["y"] += pt["vy"] * dt
+                pt["vx"] *= max(0.0, 1.0 - 2.4 * dt)
+                pt["vy"] += 24.0 * dt
+                alive.append(pt)
+            self._particles = alive
+
+    def _trigger_squash(self, impact: float) -> None:
+        if impact <= 0:
+            return
+        self._squash_amp = max(0.22, min(1.0, impact / 1500.0))
+        self._squash_t = SQUASH_TIME
+
+    def _squash_factor(self) -> float:
+        """落地挤压系数：落地瞬间最大，随后按余弦曲线回弹到 0。"""
+        if self._squash_t <= 0.0:
+            return 0.0
+        progress = 1.0 - self._squash_t / SQUASH_TIME    # 0 → 1
+        return self._squash_amp * math.cos(progress * math.pi * 0.5)
+
+    def _spawn_dust(self, impact: float) -> None:
+        """重重落地时在脚边扬起一圈小灰尘。"""
+        if impact < 260.0:
+            return
+        strength = max(0.2, min(1.0, impact / 1500.0))
+        count = int(6 + strength * 8)
+        cx = self.width() * 0.5
+        feet_y = self.height() - 1.0
+        for _ in range(count):
+            side = random.choice((-1.0, 1.0))
+            self._particles.append({
+                "x": cx + side * random.uniform(4.0, 30.0) * self.scale,
+                "y": feet_y - random.uniform(0.0, 3.0),
+                "vx": side * random.uniform(18.0, 95.0) * (0.6 + strength),
+                "vy": -random.uniform(4.0, 38.0) * (0.6 + strength),
+                "age": 0.0,
+                "life": random.uniform(0.38, 0.72),
+                "r": random.uniform(2.4, 5.2) * max(0.7, self.scale),
+            })
+
+    def _observe_cursor(self, dt: float) -> None:
+        """观察鼠标：待机时面向鼠标；很久不动后再次移动就打招呼。"""
+        cur = QCursor.pos()
+        if cur != self._last_cursor:
+            self._last_cursor = cur
+            self._cursor_idle = 0.0
+            if self._away:
+                self._away = False
+                if (self.state not in (State.DRAG, State.FALL)
+                        and not self._auto_hidden and self.isVisible()):
+                    self.quiet_t = 0.0
+                    self._reset_chat_timer()
+                    if self.state is State.SLEEP:
+                        self._set_state(State.HAPPY)
+                        self.say(random.choice(BACK_LINES + WAKE_UP_LINES), force=True)
+                    else:
+                        self.say(random.choice(BACK_LINES), force=True)
+        else:
+            self._cursor_idle += dt
+            if not self._away and self._cursor_idle >= AWAY_AFTER:
+                self._away = True
+
+        # 待机 / 短反应状态下面向鼠标（带 48px 迟滞，避免鼠标停在正中时来回翻转）
+        if self.state in (State.IDLE, State.SURPRISED, State.HAPPY, State.DIZZY):
+            cx = self.x() + self.width() * 0.5
+            cy = self.y() + self.height() * 0.55
+            dx = cur.x() - cx
+            dy = cur.y() - cy
+            if abs(dy) < self.height() * 0.9:
+                if dx < -48.0 * self.scale:
+                    self._face_left = True
+                elif dx > 48.0 * self.scale:
+                    self._face_left = False
+
+    # =====================================================================
+    # 五、台词：时间感知的问候与自言自语
+    # =====================================================================
+    @staticmethod
+    def _time_period() -> str:
+        h = time.localtime().tm_hour
+        if 5 <= h < 11:
+            return "morning"
+        if 11 <= h < 14:
+            return "noon"
+        if 14 <= h < 18:
+            return "afternoon"
+        if 18 <= h < 23:
+            return "evening"
+        return "late_night"
+
+    def _greeting_for_now(self) -> str:
+        return random.choice(GREETING_LINES + TIME_GREETINGS[self._time_period()])
+
+    def _pick_talk(self) -> str:
+        if random.random() < 0.35:
+            return random.choice(TIME_TALK_LINES[self._time_period()])
+        return random.choice(TALK_LINES)
+
+    def _reset_chat_timer(self) -> None:
+        self._next_chat = random.uniform(IDLE_CHAT_MIN, IDLE_CHAT_MAX)
+
+    # =====================================================================
+    # 六、专注计时（番茄钟）
+    # =====================================================================
+    def _start_focus(self, mode: str, minutes: int) -> None:
+        """开始一段专注或休息计时。"""
+        minutes = max(1, int(minutes))
+        self.focus_mode = mode
+        self.focus_total = float(minutes * 60)
+        self.focus_left = self.focus_total
+        self.quiet_t = 0.0
+        self._reset_chat_timer()
+        if mode == "focus":
+            self.stat_focus += 1
+            self._save_settings()
+            self.say(random.choice(FOCUS_START_LINES), force=True)
+        else:
+            self.say(random.choice(BREAK_START_LINES), force=True)
+        self._sync_overlays()
+        self._update_tray_tooltip()
+
+    def _stop_focus(self, announce: bool = True) -> None:
+        """提前结束当前计时。"""
+        if not self.focus_mode:
+            return
+        self.focus_mode = None
+        self.focus_left = 0.0
+        self.focus_total = 0.0
+        self._sync_overlays()
+        self._update_tray_tooltip()
+        if announce:
+            self.say(random.choice(FOCUS_STOP_LINES), force=True)
+
+    def _tick_focus(self, dt: float) -> None:
+        if not self.focus_mode:
+            return
+        self.focus_left -= dt
+        if self.focus_left > 0:
+            return
+        if self.focus_mode == "focus":
+            # 专注结束 → 通知 + 自动进入短休
+            self._notify("专注结束", "辛苦了，休息一下眼睛吧。")
+            self._start_focus("break", BREAK_MINUTES)
+        else:
+            # 休息结束 → 回到普通状态
+            self.focus_mode = None
+            self.focus_left = 0.0
+            self.focus_total = 0.0
+            self.quiet_t = 0.0
+            if self.state in (State.IDLE, State.WALK, State.SLEEP):
+                self._set_state(State.HAPPY)
+            self.say(random.choice(BREAK_DONE_LINES), force=True)
+            self._notify("休息结束", "状态回满了吗？继续加油吧。")
+
+    def _ask_custom_focus(self) -> None:
+        dlg = FocusDurationDialog(CUSTOM_FOCUS_DEFAULT)
+        if dlg.exec() == QDialog.Accepted:
+            self._start_focus("focus", dlg.minutes())
+
+    def _sync_overlays(self) -> None:
+        """让专注浮窗跟随桌宠显示 / 隐藏，并刷新倒计时。"""
+        visible = self.isVisible() and not self._auto_hidden
+        if self.focus_mode and visible:
+            label = FOCUS_LABEL[self.focus_mode]
+            left = max(0.0, self.focus_left)
+            mm, ss = divmod(int(math.ceil(left)), 60)
+            ratio = 1.0 - (left / self.focus_total) if self.focus_total > 0 else 0.0
+            self.chip.set_status(f"{label} {mm:02d}:{ss:02d}", ratio)
+            self._anchor_chip()
+            if not self.chip.isVisible():
+                self.chip.show()
+            self.chip.raise_()
+        elif self.chip.isVisible():
+            self.chip.hide()
+
+    def _anchor_chip(self) -> None:
+        """把专注浮窗摆到桌宠头顶；有气泡时摆在气泡上方，避免互相遮挡。"""
+        ag = self._screen_geom()
+        w, h = self.chip.width(), self.chip.height()
+        center_x = self.x() + self.width() // 2
+        if self.bubble.isVisible():
+            y = self.bubble.y() - h - 2
+        else:
+            y = self.y() - h + 4
+        x = max(ag.left() + 4, min(center_x - w // 2, ag.right() - w - 3))
+        y = max(ag.top() + 4, y)
+        self.chip.move(x, y)
+
+    # =====================================================================
+    # 七、定时提醒 / 整点报时
+    # =====================================================================
+    def _check_clock(self) -> None:
+        cur = time.strftime("%H:%M")
+        if cur == self._last_minute:
+            return
+        self._last_minute = cur
+        due = [r for r in self.reminders if r["time"] == cur]
+        if due:
+            self._fire_reminder("；".join(r["text"] for r in due))
+        if self.hour_chime and cur.endswith(":00"):
+            hour = int(cur[:2])
+            if hour in HOUR_CHIME_HOURS:
+                self._hour_chime(hour)
+
+    def _fire_reminder(self, text: str) -> None:
+        self.quiet_t = 0.0
+        self._reset_chat_timer()
+        if self.state not in (State.DRAG, State.FALL):
+            self._set_state(State.HAPPY)
+        self.say(text, force=True)
+        self._notify("无名者 · 提醒", text)
+
+    def _hour_chime(self, hour: int) -> None:
+        self.quiet_t = 0.0
+        text = f"整点啦，现在是 {hour} 点。{random.choice(HOUR_CHIME_TAILS)}"
+        self.say(text, force=True)
+
+    def _ask_add_reminder(self) -> None:
+        dlg = AddReminderDialog()
+        if dlg.exec() != QDialog.Accepted:
+            return
+        t, text = dlg.values()
+        if not any(r["time"] == t and r["text"] == text for r in self.reminders):
+            self.reminders.append({"time": t, "text": text})
+            self.reminders.sort(key=lambda r: r["time"])
+            self._save_settings()
+        self.quiet_t = 0.0
+        self.say(f"记下了，每天 {t} 我会提醒你的。", force=True)
+
+    def _open_reminders(self) -> None:
+        dlg = ManageRemindersDialog(self.reminders)
+        dlg.exec()
+        new_items = dlg.reminders()
+        if new_items != self.reminders:
+            self.reminders = new_items
+            self._save_settings()
+
+    def _notify(self, title: str, text: str) -> None:
+        """系统托盘通知（没有托盘时静默跳过）。"""
+        if self.tray is not None:
+            self.tray.showMessage(title, text, QSystemTrayIcon.MessageIcon.Information, 5000)
+
+    # =====================================================================
+    # 八、全屏自动避让（Windows）
+    # =====================================================================
+    def _tick_fullscreen(self, dt: float) -> None:
+        if not self.auto_hide_fs or sys.platform != "win32":
+            return
+        self._fs_poll_t -= dt
+        if self._fs_poll_t > 0:
+            return
+        self._fs_poll_t = 0.4
+        if self._dragging or self.state is State.DRAG:
+            return
+        try:
+            exclude = {int(self.winId()), int(self.bubble.winId()), int(self.chip.winId())}
+        except Exception:
+            exclude = None
+        full = self._fs_watcher.is_fullscreen(exclude)
+        if full and not self._auto_hidden and self.isVisible():
+            # 全屏应用（游戏 / 全屏视频）盖住屏幕时暂时躲起来
+            self._auto_hidden = True
+            self.bubble.hide()
+            self.chip.hide()
+            self.hide()
+        elif not full and self._auto_hidden:
+            self._auto_hidden = False
+            if not self._user_hidden:
+                self.show()
+                self._sync_opacity()
+                self.raise_()
+
+    # =====================================================================
+    # 九、绘制：当前帧 + 程序化的“小动作”（呼吸、颠步、弹跳、抖动、Zzz、倾斜…）
+    # =====================================================================
+    def _frame(self, name: str) -> QPixmap:
+        """按当前面向取帧（朝左时用水平翻转版本）。"""
+        return self.frames_flip[name] if self._face_left else self.frames[name]
+
     def _current_pixmap(self) -> QPixmap:
         st = self.state
         if st is State.IDLE:
-            return self.frames["idle_1"] if self.blink_left > 0 else self.frames["idle_0"]
+            return self._frame("idle_1" if self.blink_left > 0 else "idle_0")
         if st is State.WALK:
             name = "walk_0" if int(self.anim_t * 6.5) % 2 == 0 else "walk_1"
             return self.frames_flip[name] if self.direction < 0 else self.frames[name]
         if st is State.SLEEP:
             return self.frames["sleep"]
         if st is State.SURPRISED:
-            return self.frames["surprised"]
+            return self._frame("surprised")
         if st is State.HAPPY:
-            return self.frames["happy"]
+            return self._frame("happy")
+        if st is State.DIZZY:
+            return self._frame("idle_1")          # 闭着眼、晕乎乎的样子
         return self.frames["dragged"]          # DRAG / FALL 都用“被拎起”那一帧
 
     def _paint_offset(self) -> tuple[float, float]:
@@ -612,11 +1639,67 @@ class DesktopPet(QWidget):
         p = QPainter(self)
         p.setRenderHint(QPainter.SmoothPixmapTransform, True)
         p.setRenderHint(QPainter.Antialiasing, True)
-        dx, dy = self._paint_offset()
-        p.drawPixmap(QPointF(dx, dy), self._current_pixmap())
+        self._paint_sprite(p)
+        if self.state is State.DIZZY:
+            self._draw_dizzy_stars(p)
+        self._draw_particles(p)
         if self.state is State.SLEEP:
             self._draw_zzz(p)
         p.end()
+
+    def _paint_sprite(self, p: QPainter) -> None:
+        """画出精灵本体，并叠加拖拽倾斜、晕眩摇晃和落地挤压。"""
+        w, h = self.width(), self.height()
+        dx, dy = self._paint_offset()
+        p.save()
+
+        angle = self.tilt
+        if self.state is State.DIZZY:           # 晕眩时左右摇晃，幅度逐渐收小
+            fade = max(0.0, 1.0 - self.state_t / DIZZY_TIME * 0.45)
+            angle += math.sin(self.state_t * 13.0) * 9.0 * fade
+        if abs(angle) > 0.02:
+            px, py = w * 0.5, h * 0.60
+            p.translate(px, py)
+            p.rotate(angle)
+            p.translate(-px, -py)
+
+        sq = self._squash_factor()
+        if sq > 0.001:                          # 以脚底为基准：横向略胖、纵向略扁
+            p.translate(w * 0.5, h)
+            p.scale(1.0 + 0.12 * sq, 1.0 - 0.16 * sq)
+            p.translate(-w * 0.5, -h)
+
+        p.drawPixmap(QPointF(dx, dy), self._current_pixmap())
+        p.restore()
+
+    def _draw_dizzy_stars(self, p: QPainter) -> None:
+        """晕眩时三颗小金星绕着脑袋转圈（近大远小、近亮远暗）。"""
+        w, h, k = self.width(), self.height(), self.scale
+        cx, cy = w * 0.5, h * 0.21
+        rx, ry = w * 0.21, h * 0.045
+        for i in range(3):
+            ang = self.state_t * 5.4 + i * (2.0 * math.pi / 3.0)
+            x = cx + rx * math.cos(ang)
+            y = cy + ry * math.sin(ang)
+            r_out = (7.4 + 2.0 * math.sin(ang)) * k
+            alpha = max(0, min(255, int(170 + 80 * (0.5 + 0.5 * math.sin(ang)))))
+            p.setPen(QPen(QColor(120, 86, 18, alpha), max(1.0, 1.1 * k)))
+            p.setBrush(QColor(255, 214, 92, alpha))
+            p.drawPath(_star_path(x, y, r_out, r_out * 0.46, rot=self.state_t * 2.2 + i))
+
+    def _draw_particles(self, p: QPainter) -> None:
+        """落地扬起的灰尘粒子：向外扩散、逐渐变大变淡。"""
+        if not self._particles:
+            return
+        p.setPen(Qt.NoPen)
+        for pt in self._particles:
+            life_ratio = pt["age"] / pt["life"]
+            alpha = int(170 * (1.0 - life_ratio) ** 1.4)
+            if alpha <= 2:
+                continue
+            p.setBrush(QColor(148, 166, 200, alpha))
+            r = pt["r"] * (1.0 + 0.8 * life_ratio)
+            p.drawEllipse(QPointF(pt["x"], pt["y"]), r, r)
 
     def _draw_zzz(self, p: QPainter) -> None:
         """睡觉时在帽子右上方画三个往上飘、渐隐的 Z z z。"""
@@ -634,7 +1717,7 @@ class DesktopPet(QWidget):
             p.drawText(QPointF(x, y), "Z" if i % 2 == 0 else "z")
 
     # =====================================================================
-    # 五、鼠标交互：点、双击、拖、滚轮、右键菜单
+    # 十、鼠标交互：点、双击、拖、滚轮、右键菜单
     # =====================================================================
     def _is_on_character(self, pos: QPointF) -> bool:
         """透明度命中检测：点在透明区域不算点到她（避免点到空气也有反应）。"""
@@ -656,6 +1739,9 @@ class DesktopPet(QWidget):
         self._press_global = e.globalPosition().toPoint()
         self._press_win = self.pos()
         self._dragging = False
+        self._drag_vx = 0.0
+        self._last_move_t = time.perf_counter()
+        self._last_gx = float(self._press_global.x())
         self._vel_samples = [(time.perf_counter(), QPoint(self.pos()))]
         self.setCursor(Qt.ClosedHandCursor)
         e.accept()
@@ -672,14 +1758,24 @@ class DesktopPet(QWidget):
                 self._click_timer.stop()
                 self._pending_click = False
             self.quiet_t = 0.0
+            self._reset_chat_timer()
+            self.stat_drag += 1
+            self._save_settings()
             self._set_state(State.DRAG)
             now = time.perf_counter()
             if now - self._last_drag_line > 6.0:        # 台词别刷屏
                 self._last_drag_line = now
                 self.say(random.choice(DRAG_LINES))
         if self._dragging:
-            self.move(self._press_win + delta)
             now = time.perf_counter()
+            self.move(self._press_win + delta)
+            # 平滑估算水平速度，用来驱动身体倾斜
+            dt_m = now - self._last_move_t
+            if dt_m > 0.001:
+                inst_vx = max(-1600.0, min(1600.0, (cur.x() - self._last_gx) / dt_m))
+                self._drag_vx = self._drag_vx * 0.7 + inst_vx * 0.3
+            self._last_move_t = now
+            self._last_gx = float(cur.x())
             self._vel_samples.append((now, QPoint(self.pos())))
             # 只保留最近 0.12 秒的轨迹样本，用来估算松手瞬间的速度
             self._vel_samples = [s for s in self._vel_samples if now - s[0] <= 0.12]
@@ -688,7 +1784,7 @@ class DesktopPet(QWidget):
     def mouseReleaseEvent(self, e) -> None:
         if e.button() != Qt.LeftButton:
             return
-        self.setCursor(Qt.PointingHandCursor)
+        self.setCursor(Qt.ArrowCursor if self.click_through else Qt.PointingHandCursor)
         if self._suppress_release:                      # 双击流程收尾的松手：不当作单击
             self._suppress_release = False
             e.accept()
@@ -705,6 +1801,7 @@ class DesktopPet(QWidget):
                 vy = (p1.y() - p0.y()) / span
             self.vx = max(-1800.0, min(1800.0, vx)) * 0.8   # 惯性别太夸张，稍微收一点
             self.vy = max(-1400.0, min(1400.0, vy)) * 0.6
+            self._drag_vx = 0.0
             self._set_state(State.FALL)
             self._press_ok = False
             e.accept()
@@ -741,12 +1838,14 @@ class DesktopPet(QWidget):
 
     def _build_menu(self) -> QMenu:
         """组装右键菜单：所有常用功能都在这里。"""
+        self._last_cursor = QCursor.pos()
+        self._cursor_idle = 0.0
         self.quiet_t = 0.0
         menu = QMenu(self)
         menu.setStyleSheet(MENU_QSS)
 
         act_talk = menu.addAction("让她说句话")
-        act_talk.triggered.connect(lambda: self.say(random.choice(TALK_LINES), force=True))
+        act_talk.triggered.connect(lambda: self.say(self._pick_talk(), force=True))
         act_pet = menu.addAction("摸摸头")
         act_pet.triggered.connect(self._on_pet)
 
@@ -755,13 +1854,27 @@ class DesktopPet(QWidget):
             act_sleep.triggered.connect(self._wake_up)
         else:
             act_sleep = menu.addAction("哄她睡一会儿")
-            act_sleep.triggered.connect(lambda: (setattr(self, "quiet_t", SLEEP_AFTER + 1.0), self._set_state(State.SLEEP)))
+            act_sleep.triggered.connect(self._go_to_sleep)
+        menu.addSeparator()
+
+        self._add_focus_actions(menu)
+        self._add_reminder_actions(menu)
         menu.addSeparator()
 
         act_walk = menu.addAction("自由走动")
         act_walk.setCheckable(True)
         act_walk.setChecked(self.auto_walk)
         act_walk.toggled.connect(self._set_auto_walk)
+
+        act_chat = menu.addAction("偶尔自言自语")
+        act_chat.setCheckable(True)
+        act_chat.setChecked(self.idle_chat)
+        act_chat.toggled.connect(self._set_idle_chat)
+
+        act_through = menu.addAction("鼠标穿透（点不到她）")
+        act_through.setCheckable(True)
+        act_through.setChecked(self.click_through)
+        act_through.toggled.connect(self._set_click_through)
 
         # 大小档位（互斥单选）
         size_menu = menu.addMenu("大小")
@@ -780,8 +1893,21 @@ class DesktopPet(QWidget):
         act_top.setChecked(self.topmost)
         act_top.toggled.connect(self._set_topmost)
 
+        if sys.platform == "win32":
+            act_fs = menu.addAction("全屏应用时自动避让")
+            act_fs.setCheckable(True)
+            act_fs.setChecked(self.auto_hide_fs)
+            act_fs.toggled.connect(self._set_auto_hide_fs)
+
         act_home = menu.addAction("回到屏幕底部")
         act_home.triggered.connect(self._reset_position)
+
+        if sys.platform == "win32":
+            act_auto = menu.addAction("开机自启")
+            act_auto.setCheckable(True)
+            act_auto.setChecked(windows_autostart_enabled())
+            act_auto.toggled.connect(self._set_autostart)
+
         menu.addSeparator()
 
         act_about = menu.addAction("关于")
@@ -790,8 +1916,42 @@ class DesktopPet(QWidget):
         act_quit.triggered.connect(self._quit)
         return menu
 
+    def _add_focus_actions(self, parent_menu: QMenu) -> None:
+        """往菜单里加“专注计时”子菜单（右键菜单与托盘菜单共用）。"""
+        focus_menu = parent_menu.addMenu("专注计时")
+        focus_menu.setStyleSheet(MENU_QSS)
+        for label, mode, minutes in FOCUS_PRESETS:
+            act = focus_menu.addAction(label)
+            act.triggered.connect(lambda _=False, m=mode, mins=minutes: self._start_focus(m, mins))
+        act_custom = focus_menu.addAction("自定义时长…")
+        act_custom.triggered.connect(self._ask_custom_focus)
+        focus_menu.addSeparator()
+        act_stop = focus_menu.addAction("结束计时")
+        act_stop.setEnabled(self.focus_mode is not None)
+        act_stop.triggered.connect(lambda: self._stop_focus(True))
+        if self.focus_mode:
+            left = max(0.0, self.focus_left)
+            mm, ss = divmod(int(math.ceil(left)), 60)
+            info = focus_menu.addAction(f"{FOCUS_LABEL[self.focus_mode]}中 · 剩余 {mm:02d}:{ss:02d}")
+            info.setEnabled(False)
+
+    def _add_reminder_actions(self, parent_menu: QMenu) -> None:
+        """往菜单里加“提醒”子菜单。"""
+        rem_menu = parent_menu.addMenu("提醒")
+        rem_menu.setStyleSheet(MENU_QSS)
+        act_add = rem_menu.addAction("添加定时提醒…")
+        act_add.triggered.connect(self._ask_add_reminder)
+        manage_label = f"管理提醒（{len(self.reminders)}）" if self.reminders else "管理提醒"
+        act_manage = rem_menu.addAction(manage_label)
+        act_manage.triggered.connect(self._open_reminders)
+        rem_menu.addSeparator()
+        act_chime = rem_menu.addAction("整点报时（8:00–23:00）")
+        act_chime.setCheckable(True)
+        act_chime.setChecked(self.hour_chime)
+        act_chime.toggled.connect(self._set_hour_chime)
+
     # =====================================================================
-    # 六、菜单动作
+    # 十一、菜单动作
     # =====================================================================
     def set_scale(self, s: float) -> None:
         """改变缩放比例，同时保持“脚底中心”位置不动（原地变大变小）。"""
@@ -814,6 +1974,58 @@ class DesktopPet(QWidget):
         self.auto_walk = bool(on)
         self._save_settings()
 
+    def _set_idle_chat(self, on: bool) -> None:
+        self.idle_chat = bool(on)
+        if self.idle_chat:
+            self._reset_chat_timer()
+        self._save_settings()
+
+    def _set_hour_chime(self, on: bool) -> None:
+        self.hour_chime = bool(on)
+        self._save_settings()
+
+    def _set_auto_hide_fs(self, on: bool) -> None:
+        self.auto_hide_fs = bool(on)
+        self._fs_poll_t = 0.0
+        self._save_settings()
+        if not self.auto_hide_fs and self._auto_hidden:
+            self._auto_hidden = False
+            if not self._user_hidden:
+                self.show()
+                self.raise_()
+
+    def _set_autostart(self, on: bool) -> None:
+        """切换开机自启；失败时弹窗并恢复勾选状态。"""
+        if set_windows_autostart(bool(on)):
+            return
+        QMessageBox.warning(None, "开机自启", "设置开机自启失败，请检查系统权限后再试。")
+        act = self.sender()
+        if act is not None:
+            act.blockSignals(True)
+            act.setChecked(not bool(on))
+            act.blockSignals(False)
+
+    def _set_click_through(self, on: bool) -> None:
+        """切换鼠标穿透：开启后鼠标点击会直接穿过她落到后面的窗口，需从托盘菜单关闭。"""
+        on = bool(on)
+        if on == self.click_through:
+            return
+        self.click_through = on
+        visible = self.isVisible()
+        self._dragging = False
+        self._press_ok = False
+        self._apply_window_flags()
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WA_ShowWithoutActivating, True)
+        if visible:
+            self.show()
+        self.setCursor(Qt.ArrowCursor if on else Qt.PointingHandCursor)
+        self._sync_opacity()
+        if on and self.state is State.DRAG:
+            self._set_state(State.IDLE)
+        self._save_settings()
+        self._update_tray_tooltip()
+
     def _set_topmost(self, on: bool) -> None:
         """切换置顶。改窗口标志后需要重新 show 一次才会生效。"""
         self.topmost = bool(on)
@@ -823,26 +2035,29 @@ class DesktopPet(QWidget):
         self.setAttribute(Qt.WA_ShowWithoutActivating, True)
         if visible:
             self.show()
+        self._sync_opacity()
+        self._save_settings()
 
     def _reset_position(self) -> None:
         """回到主屏底部正中间。"""
         ag = QGuiApplication.primaryScreen().availableGeometry()
         self.move(ag.center().x() - self.width() // 2, ag.bottom() - self.height() + 1)
+        if self.state not in (State.DRAG, State.FALL):
+            self._set_state(State.IDLE)
         self._save_settings()
 
     def _show_about(self) -> None:
-        QMessageBox.information(
-            None,
-            "关于 · 无名者桌宠",
-            "无名者 · 桌宠  v1.0\n"
-            "——「这不是我们第一次见面了，但请容我重新自我介绍——无名者。」\n\n"
-            "操作说明：\n"
-            "· 左键单击：戳一戳        · 左键双击：摸摸头\n"
-            "· 按住拖动：松手会自由落体 · 滚轮：缩放大小\n"
-            "· 右键：更多选项          · 托盘图标：显示/隐藏、退出\n\n"
-            "本作为《重返未来：1999》角色「无名者（Ms. Stranger）」的\n"
-            "非商业同人二创，角色与设定版权归原作权利方所有，请勿商用。",
-        )
+        lines = [
+            f"已陪伴你 {self._companion_days()} 天 · 被戳 {self.stat_poke} 次 · 被摸头 {self.stat_pet} 次",
+            f"被拎起 {self.stat_drag} 次 · 专注 {self.stat_focus} 次",
+        ]
+        AboutDialog(lines).exec()
+
+    def _companion_days(self) -> int:
+        try:
+            return max(1, (date.today() - date.fromisoformat(self.first_use)).days + 1)
+        except ValueError:
+            return 1
 
     def _quit(self) -> None:
         self._quitting = True
@@ -850,48 +2065,90 @@ class DesktopPet(QWidget):
         QApplication.instance().quit()
 
     # =====================================================================
-    # 七、对话气泡
+    # 十二、对话气泡
     # =====================================================================
     def say(self, text: str, force: bool = False) -> None:
-        """显示一句话。force=False 时如果气泡上还有字就不打断（避免睡觉台词盖掉点击台词）。"""
+        """显示一句话。force=False 时如果气泡上还有字就不打断；桌宠不可见时不显示气泡。"""
+        if self._auto_hidden or not self.isVisible():
+            return
         if not force and self.bubble.isVisible():
             return
         self.bubble.show_text(text, self)
 
     # =====================================================================
-    # 八、系统托盘
+    # 十三、系统托盘
     # =====================================================================
     def _setup_tray(self) -> None:
         if not QSystemTrayIcon.isSystemTrayAvailable():
             return
         tray = QSystemTrayIcon(QIcon(str(ASSET_DIR / "tray_icon.png")), self)
-        tray.setToolTip("无名者 · 桌宠\n左键单击显示/隐藏")
         menu = QMenu()
         menu.setStyleSheet(MENU_QSS)
-        menu.addAction("显示 / 隐藏").triggered.connect(self._toggle_visible)
-        menu.addAction("让她说句话").triggered.connect(lambda: self.say(random.choice(TALK_LINES), force=True))
-        menu.addAction("摸摸头").triggered.connect(self._on_pet)
-        menu.addSeparator()
-        menu.addAction("退出").triggered.connect(self._quit)
+        menu.aboutToShow.connect(self._rebuild_tray_menu)
         tray.setContextMenu(menu)
-        self._tray_menu = menu          # 必须持有引用，否则 Python 垃圾回收会连菜单一起删掉
+        self._tray_menu = menu
         tray.activated.connect(self._on_tray_activated)
+        self._rebuild_tray_menu()
         tray.show()
         self.tray = tray
+        self._last_tip = ""
+        self._update_tray_tooltip()
+
+    def _rebuild_tray_menu(self) -> None:
+        """每次打开托盘菜单前重建，保证勾选状态和专注进度是最新的。"""
+        menu = self._tray_menu
+        if menu is None:
+            return
+        menu.clear()
+        menu.addAction("显示 / 隐藏").triggered.connect(self._toggle_visible)
+        menu.addAction("让她说句话").triggered.connect(lambda: self.say(self._pick_talk(), force=True))
+        menu.addAction("摸摸头").triggered.connect(self._on_pet)
+        menu.addSeparator()
+        self._add_focus_actions(menu)
+        menu.addSeparator()
+        act_through = menu.addAction("鼠标穿透（点不到她）")
+        act_through.setCheckable(True)
+        act_through.setChecked(self.click_through)
+        act_through.toggled.connect(self._set_click_through)
+        menu.addSeparator()
+        menu.addAction("退出").triggered.connect(self._quit)
+
+    def _update_tray_tooltip(self) -> None:
+        if self.tray is None:
+            return
+        if self.focus_mode:
+            left = max(0.0, self.focus_left)
+            mm, ss = divmod(int(math.ceil(left)), 60)
+            tip = f"无名者 · 桌宠\n{FOCUS_LABEL[self.focus_mode]}剩余 {mm:02d}:{ss:02d}"
+        elif self.click_through:
+            tip = "无名者 · 桌宠\n鼠标穿透中（在托盘菜单里可关闭）"
+        else:
+            tip = "无名者 · 桌宠\n左键单击显示/隐藏"
+        if tip != self._last_tip:
+            self._last_tip = tip
+            self.tray.setToolTip(tip)
 
     def _on_tray_activated(self, reason) -> None:
         if reason in (QSystemTrayIcon.ActivationReason.Trigger, QSystemTrayIcon.ActivationReason.DoubleClick):
             self._toggle_visible()
 
     def _toggle_visible(self) -> None:
-        if self.isVisible():
+        if self.isVisible() and not self._auto_hidden:
+            self._user_hidden = True
             self.hide()
+            self.bubble.hide()
+            self.chip.hide()
+            self._update_tray_tooltip()
         else:
-            self.show()
-            self.raise_()
+            self._user_hidden = False
+            if not self._auto_hidden:
+                self.show()
+                self._sync_opacity()
+                self.raise_()
+            self._update_tray_tooltip()
 
     # =====================================================================
-    # 九、偏好读写与窗口关闭
+    # 十四、偏好读写与窗口关闭
     # =====================================================================
     def _load_float(self, key: str, default: float, lo: float, hi: float) -> float:
         try:
@@ -900,22 +2157,74 @@ class DesktopPet(QWidget):
             v = default
         return max(lo, min(hi, v))
 
+    def _load_int(self, key: str, default: int) -> int:
+        try:
+            return max(0, int(self.settings.value(key, default)))
+        except (TypeError, ValueError):
+            return default
+
     def _load_bool(self, key: str, default: bool) -> bool:
         v = self.settings.value(key, default)
         if isinstance(v, bool):
             return v
         return str(v).lower() in ("1", "true", "yes")
 
+    def _load_reminders(self) -> list[dict]:
+        """从设置里读回定时提醒列表；数据损坏时安全回退为空列表。"""
+        raw = self.settings.value("reminders", "")
+        try:
+            data = json.loads(raw) if raw else []
+        except (TypeError, ValueError):
+            data = []
+        out: list[dict] = []
+        if isinstance(data, list):
+            for item in data:
+                if not (isinstance(item, dict) and isinstance(item.get("time"), str) and isinstance(item.get("text"), str)):
+                    continue
+                t = item["time"].strip()
+                if len(t) == 5 and t[2] == ":" and t.replace(":", "").isdigit():
+                    out.append({"time": t, "text": item["text"][:60]})
+        return out
+
+    def _load_first_use(self) -> str:
+        raw = str(self.settings.value("first_use", "") or "")
+        try:
+            date.fromisoformat(raw)
+            return raw
+        except ValueError:
+            today = date.today().isoformat()
+            self.settings.setValue("first_use", today)
+            return today
+
     def _save_settings(self) -> None:
         self.settings.setValue("scale", self.scale)
         self.settings.setValue("topmost", self.topmost)
         self.settings.setValue("auto_walk", self.auto_walk)
+        self.settings.setValue("click_through", self.click_through)
+        self.settings.setValue("idle_chat", self.idle_chat)
+        self.settings.setValue("auto_hide_fs", self.auto_hide_fs)
+        self.settings.setValue("hour_chime", self.hour_chime)
+        self.settings.setValue("reminders", json.dumps(self.reminders, ensure_ascii=False))
+        self.settings.setValue("first_use", self.first_use)
+        self.settings.setValue("stat_poke", self.stat_poke)
+        self.settings.setValue("stat_pet", self.stat_pet)
+        self.settings.setValue("stat_drag", self.stat_drag)
+        self.settings.setValue("stat_focus", self.stat_focus)
         self.settings.setValue("pos_x", self.x())
+        try:
+            scr = QGuiApplication.screenAt(self.geometry().center()) or QGuiApplication.primaryScreen()
+            if scr is not None:
+                self.settings.setValue("screen", scr.name())
+        except Exception:
+            pass
 
     def closeEvent(self, e) -> None:
         # Alt+F4 / 点关闭：有托盘时缩回托盘，没有托盘才真正退出
         if self.tray is not None and not self._quitting:
+            self._user_hidden = True
             self.hide()
+            self.bubble.hide()
+            self.chip.hide()
             e.ignore()
             return
         self._save_settings()
