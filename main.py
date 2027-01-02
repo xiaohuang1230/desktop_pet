@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-无名者 · 桌宠（Ms. Stranger Desktop Pet）v2.0
+无名者 · 桌宠（Ms. Stranger Desktop Pet）v2.1.0
 ================================================
 《重返未来：1999》角色「无名者（Ms. Stranger）」同人桌宠，基于 PySide6。
 
@@ -15,8 +15,9 @@
   · 专注计时（番茄钟）：桌面倒计时浮窗，专注结束自动衔接休息
   · 定时提醒 / 整点报时：到点气泡 + 系统通知，支持添加和管理多条每日提醒
   · 对话气泡：按角色口吻随机说话，会按早/中/晚/深夜切换问候与闲聊，自动避开屏幕边缘
+  · 检查更新 / 一键自动更新：从 GitHub Releases 获取新版，自动下载、校验、原地替换并重启
   · 右键菜单：说句话 / 摸头 / 哄睡与叫醒 / 专注计时 / 提醒 / 自由走动 / 自言自语 / 鼠标穿透 /
-              大小 / 置顶 / 全屏自动避让 / 回到屏幕底部 / 开机自启 / 关于 / 退出
+              大小 / 置顶 / 全屏自动避让 / 回到屏幕底部 / 开机自启 / 检查更新 / 关于 / 退出
   · 系统托盘常驻（穿透模式下从托盘关闭）、滚轮无级缩放、多屏位置与偏好自动记忆（QSettings）
 
 运行方式：
@@ -26,20 +27,30 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
+import os
 import random
+import re
+import shutil
+import subprocess
 import sys
+import tempfile
 import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass
 from datetime import date
 from enum import Enum
 from pathlib import Path
 
-from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, QSettings, Qt, QTime, QTimer
+from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, QSettings, Qt, QThread, QTime, QTimer, QUrl, Signal
 from PySide6.QtGui import (
     QActionGroup,
     QColor,
     QCursor,
+    QDesktopServices,
     QFont,
     QFontMetrics,
     QGuiApplication,
@@ -62,6 +73,7 @@ from PySide6.QtWidgets import (
     QListWidget,
     QMenu,
     QMessageBox,
+    QProgressBar,
     QPushButton,
     QSpinBox,
     QSystemTrayIcon,
@@ -73,7 +85,23 @@ from PySide6.QtWidgets import (
 # ---------------------------------------------------------------------------
 # 常量配置：想微调桌宠的手感，改这里就够了
 # ---------------------------------------------------------------------------
-VERSION = "2.0"
+VERSION = "2.1.0"
+
+# 自动更新：读取 GitHub 仓库最新的 Release（tag 形如 v2.2.0，附件里放新版 exe）
+GITHUB_REPO = "xiaohuang1230/desktop_pet"
+UPDATE_LATEST_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
+UPDATE_RELEASE_PAGE = f"https://github.com/{GITHUB_REPO}/releases/latest"
+UPDATE_CHECK_INTERVAL = 20 * 3600      # 自动检查更新的最短间隔（秒）
+UPDATE_HTTP_TIMEOUT = 15               # 网络请求超时（秒）
+UPDATE_AUTO_DELAY = 4.5                # 启动后多久开始静默检查更新（秒）
+UPDATER_FLAG = "--apply-update"        # 以“更新器”身份启动时带的参数
+
+# 更新完成后的开场白
+UPDATE_DONE_LINES = [
+    "更新好了，现在是 v{ver} 啦。谢谢你没有把我删掉重装。",
+    "已经换成 v{ver} 的新衣服了。嗯，合身。",
+    "v{ver} 更新完成。你之前留下的习惯，我都还记得哦。",
+]
 
 BASE_DIR = Path(__file__).resolve().parent
 ASSET_DIR = BASE_DIR / "assets"
@@ -321,6 +349,17 @@ QPushButton#ghostBtn {
 }
 QPushButton#ghostBtn:hover { background-color: #e0e8f8; }
 QPushButton#ghostBtn:disabled { background-color: #f4f6fb; color: #aab4c8; }
+QProgressBar {
+    background-color: #e8eefb;
+    border: none;
+    border-radius: 5px;
+    min-height: 10px;
+    max-height: 10px;
+}
+QProgressBar::chunk {
+    background-color: #2a3d66;
+    border-radius: 5px;
+}
 """
 
 
@@ -397,6 +436,464 @@ def set_windows_autostart(enabled: bool) -> bool:
         return True
     except OSError:
         return False
+
+
+# ---------------------------------------------------------------------------
+# 自动更新：版本比较 / 读取 GitHub Release / 下载校验 / 替换自身并重启
+# ---------------------------------------------------------------------------
+class UpdateError(Exception):
+    """更新过程中可以直接展示给用户的错误。"""
+
+
+@dataclass
+class UpdateInfo:
+    """从 Release 解析出的一个可更新版本。"""
+    version: str                 # 规范化后的版本号，如 "2.2.0"
+    tag: str                     # Release 的 tag，如 "v2.2.0"
+    notes: str                   # 更新说明（Markdown / 纯文本）
+    html_url: str                # 发布页地址
+    asset_name: str              # 附件文件名
+    download_url: str            # 附件下载地址（没有则为空）
+    size: int                    # 附件字节数（未知为 0）
+    sha256: str                  # 附件 SHA-256（Release 没提供则为空）
+
+
+def _update_log(text: str) -> None:
+    """调试用：仅在设置了环境变量 MSPET_UPDATE_LOG 时写一行日志，平时完全静默。"""
+    path = os.environ.get("MSPET_UPDATE_LOG", "").strip()
+    if not path:
+        return
+    try:
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(time.strftime("%Y-%m-%d %H:%M:%S ") + text + "\n")
+    except OSError:
+        pass
+
+
+def app_data_dir() -> Path:
+    """程序的本地缓存目录（更新临时文件、更新结果标记都放在这里）。"""
+    override = os.environ.get("MSPET_DATA_DIR", "").strip()
+    if override:
+        base = Path(override)
+    elif sys.platform == "win32":
+        base = Path(os.environ.get("LOCALAPPDATA") or tempfile.gettempdir()) / "MsStrangerPet"
+    elif sys.platform == "darwin":
+        base = Path.home() / "Library" / "Caches" / "MsStrangerPet"
+    else:
+        base = Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache")) / "MsStrangerPet"
+    try:
+        base.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+    return base
+
+
+def _update_api_url() -> str:
+    """更新检查地址；MSPET_UPDATE_API 可在测试或使用镜像时覆盖。"""
+    return os.environ.get("MSPET_UPDATE_API", "").strip() or UPDATE_LATEST_API
+
+
+def _version_key(ver: str) -> tuple[int, ...]:
+    """把 "v2.1.0" / "2.1" / "2.2.0-beta.1" 解析成可比较的数字元组。"""
+    s = str(ver or "").strip()
+    if s[:1] in ("v", "V"):
+        s = s[1:]
+    parts: list[int] = []
+    for chunk in re.split(r"[.\-_+]", s):
+        m = re.match(r"\d+", chunk)
+        if not m:
+            break
+        parts.append(int(m.group()))
+    return tuple(parts)
+
+
+def version_is_newer(remote: str, local: str) -> bool:
+    """remote 是否比 local 新（按数字段比较，缺的段补 0）。"""
+    a = list(_version_key(remote))
+    b = list(_version_key(local))
+    n = max(len(a), len(b))
+    a += [0] * (n - len(a))
+    b += [0] * (n - len(b))
+    return tuple(a) > tuple(b)
+
+
+def parse_latest_release(data: dict) -> UpdateInfo:
+    """从 GitHub Releases API 的 JSON 里取出最新版本信息与 exe 附件。"""
+    if not isinstance(data, dict):
+        raise UpdateError("更新服务器返回的数据格式不对")
+    tag = str(data.get("tag_name") or "").strip()
+    key = _version_key(tag)
+    if not tag or not key:
+        raise UpdateError("发布页里没有可识别的版本号")
+    version = ".".join(str(n) for n in key)
+    notes = str(data.get("body") or "").strip()
+
+    exe_asset: dict | None = None
+    assets = [a for a in (data.get("assets") or []) if isinstance(a, dict)]
+    # 优先挑名字里带“无名者 / desktop / pet”的 exe，否则退回第一个 exe 附件
+    for a in assets:
+        name = str(a.get("name") or "")
+        low = name.lower()
+        if low.endswith(".exe") and ("无名者" in name or "desktop" in low or "pet" in low):
+            exe_asset = a
+            break
+    if exe_asset is None:
+        for a in assets:
+            if str(a.get("name") or "").lower().endswith(".exe"):
+                exe_asset = a
+                break
+
+    asset_name = download_url = sha256 = ""
+    size = 0
+    if exe_asset is not None:
+        asset_name = str(exe_asset.get("name") or "")
+        download_url = str(exe_asset.get("browser_download_url") or "")
+        try:
+            size = max(0, int(exe_asset.get("size") or 0))
+        except (TypeError, ValueError):
+            size = 0
+        digest = str(exe_asset.get("digest") or "").strip().lower()
+        if digest.startswith("sha256:"):
+            sha256 = digest.split(":", 1)[1].strip()
+    return UpdateInfo(
+        version=version,
+        tag=tag,
+        notes=notes,
+        html_url=str(data.get("html_url") or UPDATE_RELEASE_PAGE),
+        asset_name=asset_name,
+        download_url=download_url,
+        size=size,
+        sha256=sha256,
+    )
+
+
+def fetch_latest_release() -> UpdateInfo:
+    """联网读取最新 Release；网络或数据异常时抛出 UpdateError。"""
+    url = _update_api_url()
+    req = urllib.request.Request(url, headers={
+        "User-Agent": f"MsStrangerPet/{VERSION}",
+        "Accept": "application/vnd.github+json",
+    })
+    try:
+        with urllib.request.urlopen(req, timeout=UPDATE_HTTP_TIMEOUT) as resp:
+            raw = resp.read()
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            raise UpdateError("仓库里还没有发布过任何版本") from e
+        if e.code in (403, 429):
+            raise UpdateError("请求太频繁了，请稍后再试") from e
+        raise UpdateError(f"更新服务器返回错误（HTTP {e.code}）") from e
+    except urllib.error.URLError as e:
+        raise UpdateError(f"无法连接更新服务器（{_describe_net_error(e)}）") from e
+    except (OSError, TimeoutError) as e:
+        raise UpdateError(f"无法连接更新服务器（{_describe_net_error(e)}）") from e
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as e:
+        raise UpdateError("更新服务器返回的内容无法解析") from e
+    return parse_latest_release(data)
+
+
+def _describe_net_error(e: BaseException) -> str:
+    if isinstance(e, urllib.error.HTTPError):
+        return f"HTTP {e.code}"
+    if isinstance(e, urllib.error.URLError):
+        reason = e.reason
+        return str(reason) or "网络不可用"
+    return str(e) or e.__class__.__name__
+
+
+class UpdateCheckThread(QThread):
+    """后台检查更新，避免联网时卡住桌宠的动画。"""
+
+    found = Signal(object)     # UpdateInfo
+    failed = Signal(str)
+
+    def run(self) -> None:  # noqa: D401
+        _update_log("check: start")
+        try:
+            info = fetch_latest_release()
+        except UpdateError as e:
+            _update_log(f"check: failed {e}")
+            self.failed.emit(str(e))
+            return
+        except Exception as e:  # 兜底，线程里绝不能把异常抛丢
+            _update_log(f"check: error {e!r}")
+            self.failed.emit(f"检查更新时出错：{e}")
+            return
+        _update_log(f"check: latest={info.version} asset={info.asset_name or '-'} size={info.size}")
+        self.found.emit(info)
+
+
+class UpdateDownloadThread(QThread):
+    """后台下载新版 exe，完成后校验文件大小 / SHA-256 / PE 头。"""
+
+    progressed = Signal(int, int)   # 已下载字节, 总字节（未知为 0）
+    finished_ok = Signal(str)       # 下载好的文件路径
+    failed = Signal(str)
+
+    def __init__(self, info: UpdateInfo, dest: Path, parent=None) -> None:
+        super().__init__(parent)
+        self.info = info
+        self.dest = Path(dest)
+        self._cancel = False
+
+    def cancel(self) -> None:
+        self._cancel = True
+
+    def _drop(self, path: Path) -> None:
+        try:
+            path.unlink()
+        except OSError:
+            pass
+
+    def run(self) -> None:
+        tmp = self.dest.with_name(self.dest.name + ".part")
+        try:
+            if self._cancel:
+                self.failed.emit("已取消")
+                return
+            if not self.info.download_url:
+                self.failed.emit("这个版本没有提供可下载的 exe 附件")
+                return
+            self.dest.parent.mkdir(parents=True, exist_ok=True)
+            _update_log(f"download: start {self.info.download_url}")
+            req = urllib.request.Request(self.info.download_url, headers={
+                "User-Agent": f"MsStrangerPet/{VERSION}",
+                "Accept": "application/octet-stream",
+            })
+            digest = hashlib.sha256()
+            got = 0
+            last_emit = 0.0
+            with urllib.request.urlopen(req, timeout=UPDATE_HTTP_TIMEOUT) as resp:
+                total = 0
+                try:
+                    total = int(resp.headers.get("Content-Length") or 0)
+                except (TypeError, ValueError):
+                    total = 0
+                if total <= 0:
+                    total = int(self.info.size or 0)
+                with open(tmp, "wb") as f:
+                    while True:
+                        if self._cancel:
+                            break
+                        chunk = resp.read(128 * 1024)
+                        if not chunk:
+                            break
+                        f.write(chunk)
+                        digest.update(chunk)
+                        got += len(chunk)
+                        now = time.monotonic()
+                        if now - last_emit >= 0.1:
+                            last_emit = now
+                            self.progressed.emit(got, total)
+            if self._cancel:
+                self._drop(tmp)
+                _update_log("download: cancelled")
+                self.failed.emit("已取消")
+                return
+            if self.info.size and got != self.info.size:
+                self._drop(tmp)
+                self.failed.emit(f"文件大小不符（应为 {self.info.size} 字节，实际 {got} 字节），请重试")
+                return
+            if self.info.sha256 and digest.hexdigest().lower() != self.info.sha256.lower():
+                self._drop(tmp)
+                self.failed.emit("文件校验失败，下载可能不完整，请重试")
+                return
+            with open(tmp, "rb") as f:
+                if f.read(2) != b"MZ":
+                    self._drop(tmp)
+                    self.failed.emit("下载到的文件不是有效的 Windows 程序")
+                    return
+            os.replace(tmp, self.dest)
+            _update_log(f"download: ok {got} bytes -> {self.dest}")
+            self.progressed.emit(got, got or self.info.size or 0)
+            self.finished_ok.emit(str(self.dest))
+        except Exception as e:
+            self._drop(tmp)
+            if self._cancel:
+                _update_log("download: cancelled")
+                self.failed.emit("已取消")
+                return
+            msg = _describe_net_error(e)
+            _update_log(f"download: failed {e!r}")
+            self.failed.emit(f"下载失败：{msg}")
+
+
+def _dir_writable(path: Path) -> bool:
+    """检查目录能否写入（放在 Program Files 等受保护位置时无法自动替换）。"""
+    try:
+        probe = path / f".mspet_write_test_{os.getpid()}"
+        with open(probe, "wb") as f:
+            f.write(b"1")
+        probe.unlink()
+        return True
+    except OSError:
+        return False
+
+
+def _wait_pid_exit(pid: int, timeout: float = 20.0) -> None:
+    """等待旧进程退出（Windows 用 WaitForSingleObject，其他平台轮询）。"""
+    if pid <= 0:
+        return
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            from ctypes import wintypes
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.OpenProcess.restype = wintypes.HANDLE
+            k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            k32.WaitForSingleObject.restype = wintypes.DWORD
+            k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+            k32.CloseHandle.argtypes = [wintypes.HANDLE]
+            k32.CloseHandle.restype = wintypes.BOOL
+            handle = k32.OpenProcess(0x00100000, False, int(pid))   # SYNCHRONIZE
+            if handle:
+                try:
+                    k32.WaitForSingleObject(handle, int(timeout * 1000))
+                finally:
+                    k32.CloseHandle(handle)
+        except Exception:
+            pass
+        time.sleep(0.35)   # 给 Bootloader / 文件句柄一点释放时间
+    else:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                os.kill(pid, 0)
+            except OSError:
+                break
+            time.sleep(0.2)
+
+
+def swap_in_update(new_exe: Path, target_exe: Path, retries: int = 80, delay: float = 0.25) -> tuple[bool, str]:
+    """把 new_exe 替换到 target_exe 的位置；成功返回 (True, "")，失败返回 (False, 原因)。
+
+    做法：先把旧 exe 改名为 *.old（运行中的 exe 允许改名），再把新文件拷过来，
+    失败时尽量把旧文件恢复原状。被病毒扫描 / 索引服务短暂占用时靠重试等待。
+    """
+    new_exe = Path(new_exe)
+    target_exe = Path(target_exe)
+    if not new_exe.is_file():
+        return False, "找不到已下载的新版本文件"
+    if not target_exe.parent.is_dir():
+        return False, "找不到旧版本所在的文件夹"
+
+    backup = target_exe.with_name(target_exe.name + ".old")
+    last_err = ""
+    renamed = False
+    for _ in range(max(1, retries)):
+        try:
+            if backup.exists():
+                try:
+                    backup.unlink()
+                except OSError:
+                    pass
+            os.replace(target_exe, backup)
+            renamed = True
+            break
+        except OSError as e:
+            last_err = str(e)
+            time.sleep(delay)
+    if not renamed:
+        return False, f"无法替换程序文件（可能仍被占用或被安全软件拦截）：{last_err}"
+
+    staging = target_exe.with_name(target_exe.name + ".new")
+    try:
+        shutil.copyfile(new_exe, staging)
+        os.replace(staging, target_exe)
+    except OSError as e:
+        try:
+            if staging.exists():
+                staging.unlink()
+            os.replace(backup, target_exe)
+        except OSError:
+            pass
+        return False, f"写入新版本失败：{e}"
+
+    # 删除旧版本备份（删不掉也不影响使用，下次更新会再清）
+    for _ in range(5):
+        try:
+            if backup.exists():
+                backup.unlink()
+            break
+        except OSError:
+            time.sleep(0.15)
+    return True, ""
+
+
+def _arg_value(argv: list[str], name: str, default: str = "") -> str:
+    try:
+        return argv[argv.index(name) + 1]
+    except (ValueError, IndexError):
+        return default
+
+
+def run_updater(argv: list[str]) -> int:
+    """以更新器身份运行（由新下载的 exe 带着参数启动）：
+    等旧桌宠退出 → 用自己替换旧 exe → 启动新 exe，并把“刚更新完”写进标记文件。
+    """
+    target_s = _arg_value(argv, "--target", "")
+    try:
+        pid = int(_arg_value(argv, "--pid", "0") or "0")
+    except ValueError:
+        pid = 0
+    no_launch = "--no-launch" in argv
+    if not target_s:
+        return 2
+    target = Path(target_s)
+    new_exe = Path(sys.executable)
+    _update_log(f"updater: start new={new_exe} target={target} pid={pid}")
+
+    _wait_pid_exit(pid)
+    ok, err = swap_in_update(new_exe, target)
+    data_dir = app_data_dir()
+    if ok:
+        _update_log("updater: swap ok")
+        try:
+            (data_dir / "updated_to.txt").write_text(VERSION, encoding="utf-8")
+        except OSError:
+            pass
+        try:
+            (data_dir / "update_error.txt").unlink()
+        except OSError:
+            pass
+        if not no_launch:
+            try:
+                subprocess.Popen([str(target)], cwd=str(target.parent), close_fds=True)
+            except OSError as e:
+                _update_log(f"updater: relaunch failed {e!r}")
+        return 0
+
+    _update_log(f"updater: swap failed {err}")
+    try:
+        (data_dir / "update_error.txt").write_text(err or "未知错误", encoding="utf-8")
+    except OSError:
+        pass
+    if not no_launch and target.exists():
+        try:
+            subprocess.Popen([str(target)], cwd=str(target.parent), close_fds=True)
+        except OSError:
+            pass
+    return 1
+
+
+def cleanup_update_cache(max_age: float = 120.0) -> None:
+    """清理更新缓存目录里过期的临时文件（正在下载的文件很新，不会被误删）。"""
+    updir = app_data_dir() / "update"
+    if not updir.is_dir():
+        return
+    now = time.time()
+    try:
+        entries = list(updir.iterdir())
+    except OSError:
+        return
+    for p in entries:
+        try:
+            if p.is_file() and now - p.stat().st_mtime > max_age:
+                p.unlink()
+        except OSError:
+            pass
 
 
 class FullscreenWatcher:
@@ -884,6 +1381,225 @@ class FocusDurationDialog(CardDialog):
         return int(self.spin.value())
 
 
+class NoticeDialog(CardDialog):
+    """通用提示卡片：一段文字 + 可选“打开发布页”链接按钮 + 知道了。"""
+
+    def __init__(self, title: str, message: str, ok_text: str = "知道了",
+                 link_text: str | None = None, link_url: str | None = None) -> None:
+        super().__init__(title)
+        self.setFixedWidth(430)
+
+        lbl = QLabel(message)
+        lbl.setWordWrap(True)
+        lbl.setFont(ui_font(13))
+        self.body.addWidget(lbl)
+
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        if link_text and link_url:
+            link = QPushButton(link_text)
+            link.setObjectName("ghostBtn")
+            link.setFont(ui_font(13))
+            link.setCursor(Qt.PointingHandCursor)
+            link.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(link_url)))
+            row.addWidget(link)
+        row.addStretch(1)
+        ok = QPushButton(ok_text)
+        ok.setFont(ui_font(13, bold=True))
+        ok.setCursor(Qt.PointingHandCursor)
+        ok.setDefault(True)
+        ok.clicked.connect(self.accept)
+        row.addWidget(ok)
+        self.body.addLayout(row)
+
+
+class UpdateDialog(CardDialog):
+    """发现新版本时弹出：显示版本号与更新说明，让用户选择立即更新 / 稍后 / 打开发布页。"""
+
+    def __init__(self, info: UpdateInfo, can_auto: bool) -> None:
+        super().__init__(f"发现新版本 v{info.version}")
+        self.setFixedWidth(470)
+        self.choice = "later"          # "update" / "manual" / "later"
+        self.info = info
+        self._can_auto = can_auto
+
+        ver = QLabel(f"当前版本 v{VERSION}　→　最新版本 v{info.version}")
+        ver.setFont(ui_font(13, bold=True))
+        ver.setObjectName("cardQuote")
+        self.body.addWidget(ver)
+
+        notes_text = info.notes.strip()
+        if notes_text:
+            if len(notes_text) > 1000:
+                notes_text = notes_text[:1000].rstrip() + "\n\n……（完整内容请到发布页查看）"
+            notes = QLabel(notes_text)
+            notes.setTextFormat(Qt.MarkdownText)
+            notes.setWordWrap(True)
+            notes.setFont(ui_font(12))
+            notes.setObjectName("cardQuote")
+            self.body.addWidget(notes)
+        else:
+            self.add_hint("这次更新没有附更新说明。")
+
+        if can_auto:
+            size_txt = f"（约 {info.size / 1048576:.0f} MB）" if info.size else ""
+            hint_text = f"会下载新安装包{size_txt}并自动替换重启；你的设置、提醒、专注记录与陪伴天数都会保留。"
+        elif not info.download_url:
+            hint_text = "这个版本还没有上传 exe 安装包，请到发布页手动下载。"
+        else:
+            hint_text = "当前是源码运行模式，请到发布页下载新版打包文件；设置与陪伴记录同样会保留。"
+        self.add_hint(hint_text)
+
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        link = QPushButton("打开发布页")
+        link.setObjectName("ghostBtn")
+        link.setFont(ui_font(13))
+        link.setCursor(Qt.PointingHandCursor)
+        link.clicked.connect(self._choose_manual)
+        row.addWidget(link)
+        row.addStretch(1)
+        later = QPushButton("稍后再说")
+        later.setObjectName("ghostBtn")
+        later.setFont(ui_font(13))
+        later.setCursor(Qt.PointingHandCursor)
+        later.clicked.connect(self.reject)
+        row.addWidget(later)
+        primary = QPushButton("立即更新" if can_auto else "前往下载")
+        primary.setFont(ui_font(13, bold=True))
+        primary.setCursor(Qt.PointingHandCursor)
+        primary.setDefault(True)
+        primary.clicked.connect(self._choose_primary)
+        row.addWidget(primary)
+        self.body.addLayout(row)
+
+    def _choose_manual(self) -> None:
+        self.choice = "manual"
+        self.accept()
+
+    def _choose_primary(self) -> None:
+        self.choice = "update" if self._can_auto else "manual"
+        self.accept()
+
+
+class DownloadDialog(CardDialog):
+    """下载进度卡片：显示进度 / 失败信息，支持取消与打开发布页手动下载。"""
+
+    def __init__(self, info: UpdateInfo, dest: Path) -> None:
+        super().__init__(f"正在更新到 v{info.version}")
+        self.setFixedWidth(430)
+        self.info = info
+        self.dest = Path(dest)
+        self.downloaded: str | None = None
+        self._cancelled = False
+        self._finished = False
+
+        self.status = QLabel("正在连接下载服务器……")
+        self.status.setWordWrap(True)
+        self.status.setFont(ui_font(13))
+        self.status.setObjectName("cardQuote")
+        self.body.addWidget(self.status)
+
+        self.bar = QProgressBar()
+        self.bar.setRange(0, 100)
+        self.bar.setValue(0)
+        self.bar.setTextVisible(False)
+        self.body.addWidget(self.bar)
+
+        self.hint = self.add_hint("下载完成后会自动重启桌宠并替换为新版本；你的设置、提醒、专注记录与陪伴天数都会保留。")
+
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        self.manual_btn = QPushButton("打开发布页")
+        self.manual_btn.setObjectName("ghostBtn")
+        self.manual_btn.setFont(ui_font(13))
+        self.manual_btn.setCursor(Qt.PointingHandCursor)
+        self.manual_btn.clicked.connect(
+            lambda: QDesktopServices.openUrl(QUrl(self.info.html_url or UPDATE_RELEASE_PAGE))
+        )
+        self.manual_btn.hide()
+        row.addWidget(self.manual_btn)
+        row.addStretch(1)
+        self.cancel_btn = QPushButton("取消")
+        self.cancel_btn.setObjectName("ghostBtn")
+        self.cancel_btn.setFont(ui_font(13))
+        self.cancel_btn.setCursor(Qt.PointingHandCursor)
+        self.cancel_btn.clicked.connect(self._on_cancel_clicked)
+        row.addWidget(self.cancel_btn)
+        self.body.addLayout(row)
+
+        self._thread = UpdateDownloadThread(info, self.dest, self)
+        self._thread.progressed.connect(self._on_progress)
+        self._thread.finished_ok.connect(self._on_ok)
+        self._thread.failed.connect(self._on_fail)
+        QTimer.singleShot(0, self._thread.start)
+
+    # ---- 线程回调 ----
+    def _on_progress(self, got: int, total: int) -> None:
+        if self._finished:
+            return
+        if total > 0:
+            pct = max(0, min(100, int(got * 100 / total)))
+            self.bar.setValue(pct)
+            self.status.setText(
+                f"正在下载… {got / 1048576:.1f} / {total / 1048576:.1f} MB（{pct}%）"
+            )
+        else:
+            self.status.setText(f"正在下载… 已接收 {got / 1048576:.1f} MB")
+
+    def _on_ok(self, path: str) -> None:
+        self._finished = True
+        self.downloaded = path
+        self.bar.setValue(100)
+        self.status.setText("下载完成，正在重启并替换为新版本……")
+        self.cancel_btn.setEnabled(False)
+        QTimer.singleShot(450, self._accept_after_ok)
+
+    def _accept_after_ok(self) -> None:
+        if self.downloaded is not None:
+            self.accept()
+
+    def _on_fail(self, msg: str) -> None:
+        self._finished = True
+        try:
+            self._thread.wait(2000)
+        except Exception:
+            pass
+        if self._cancelled:
+            super().reject()
+            return
+        self.status.setText(msg if msg.startswith("下载失败") or msg.startswith("文件") or msg.startswith("这个")
+                            else f"下载失败：{msg}")
+        self.bar.hide()
+        self.hint.setText("可以检查网络后重新试试，或打开发布页用浏览器手动下载新版 exe，覆盖旧文件即可。")
+        self.manual_btn.show()
+        self.cancel_btn.setText("关闭")
+        self.cancel_btn.setEnabled(True)
+
+    # ---- 按钮 / 关闭 ----
+    def _on_cancel_clicked(self) -> None:
+        if self._thread.isRunning() and not self._cancelled and not self._finished:
+            self._cancelled = True
+            self._thread.cancel()
+            self.status.setText("正在取消下载……")
+            self.cancel_btn.setEnabled(False)
+            return
+        self.reject()
+
+    def reject(self) -> None:
+        if self.downloaded is not None:
+            self.accept()
+            return
+        if self._thread.isRunning() and not self._cancelled and not self._finished:
+            self._on_cancel_clicked()
+            return
+        try:
+            self._thread.wait(2000)
+        except Exception:
+            pass
+        super().reject()
+
+
 # ---------------------------------------------------------------------------
 # 桌宠本体：一个类管完窗口、动画、状态机、物理、交互、专注、提醒、托盘、设置
 # ---------------------------------------------------------------------------
@@ -907,6 +1623,11 @@ class DesktopPet(QWidget):
         self.stat_pet: int = self._load_int("stat_pet", 0)
         self.stat_drag: int = self._load_int("stat_drag", 0)
         self.stat_focus: int = self._load_int("stat_focus", 0)
+        self.update_auto: bool = self._load_bool("update_auto", True)
+        self.update_skip: str = str(self.settings.value("update_skip_version", "") or "")
+        self._update_last_check: float = self._load_float("update_last_check", 0.0, 0.0, 1e12)
+        self._update_busy = False
+        self._check_thread: UpdateCheckThread | None = None
         self._quitting = False
         self._user_hidden = False      # 用户主动隐藏（托盘 / 关闭窗口）
         self._auto_hidden = False      # 因全屏应用而暂时避让
@@ -1015,6 +1736,11 @@ class DesktopPet(QWidget):
 
         # 打个招呼（会按当前时间段挑一句）
         QTimer.singleShot(700, lambda: self.say(self._greeting_for_now(), force=True))
+
+        # 更新相关：更新完成提示 / 启动后静默检查 / 清理过期缓存
+        QTimer.singleShot(1500, self, self._consume_update_markers)
+        QTimer.singleShot(int(UPDATE_AUTO_DELAY * 1000), self, self._auto_check_update)
+        QTimer.singleShot(12000, self, cleanup_update_cache)
 
     # =====================================================================
     # 一、窗口与几何
@@ -1910,6 +2636,13 @@ class DesktopPet(QWidget):
 
         menu.addSeparator()
 
+        act_check = menu.addAction("检查更新…")
+        act_check.triggered.connect(lambda: self._check_update(False))
+        act_upd_auto = menu.addAction("启动时自动检查更新")
+        act_upd_auto.setCheckable(True)
+        act_upd_auto.setChecked(self.update_auto)
+        act_upd_auto.toggled.connect(self._set_auto_update)
+
         act_about = menu.addAction("关于")
         act_about.triggered.connect(self._show_about)
         act_quit = menu.addAction("退出")
@@ -2059,9 +2792,167 @@ class DesktopPet(QWidget):
         except ValueError:
             return 1
 
+    # =====================================================================
+    # 自动更新：检查 → 提示 → 下载 → 由新 exe 替换旧 exe 并重启
+    # =====================================================================
+    def _set_auto_update(self, on: bool) -> None:
+        self.update_auto = bool(on)
+        self._save_settings()
+
+    def _auto_check_update(self) -> None:
+        """启动后静默检查更新：开了开关、距上次检查超过间隔才查。"""
+        if os.environ.get("MSPET_NO_UPDATE_CHECK") == "1":
+            return
+        if not self.update_auto or self._update_busy:
+            return
+        if time.time() - self._update_last_check < UPDATE_CHECK_INTERVAL:
+            return
+        self._check_update(silent=True)
+
+    def _check_update(self, silent: bool = False) -> None:
+        if self._update_busy:
+            if not silent:
+                self.say("别急，我正在确认版本呢……", force=True)
+            return
+        self._update_busy = True
+        self._update_last_check = time.time()
+        self._save_settings()
+        if not silent:
+            self.quiet_t = 0.0
+            self.say("我去看看有没有新版本……", force=True)
+        t = UpdateCheckThread(self)
+        self._check_thread = t
+        t.found.connect(lambda info, s=silent: self._on_update_found(info, s))
+        t.failed.connect(lambda msg, s=silent: self._on_update_check_failed(msg, s))
+        t.finished.connect(lambda th=t: self._forget_check_thread(th))
+        t.start()
+
+    def _forget_check_thread(self, th: QThread) -> None:
+        if self._check_thread is th:
+            self._check_thread = None
+
+    def _on_update_found(self, info: UpdateInfo, silent: bool) -> None:
+        self._update_busy = False
+        if not version_is_newer(info.version, VERSION):
+            _update_log(f"ui: up-to-date local={VERSION} latest={info.version}")
+            if not silent:
+                NoticeDialog("检查更新", f"已经是最新版本啦（v{VERSION}）。").exec()
+            return
+        _update_log(f"ui: newer version v{info.version} available")
+        if silent:
+            if info.version == self.update_skip:
+                return
+            if self._auto_hidden or self._user_hidden or not self.isVisible():
+                self._notify("发现新版本 v" + info.version, "右键桌宠 →「检查更新…」即可升级。")
+                return
+        self._prompt_update(info, silent)
+
+    def _on_update_check_failed(self, msg: str, silent: bool) -> None:
+        self._update_busy = False
+        _update_log(f"ui: check failed {msg}")
+        if silent:
+            return
+        NoticeDialog(
+            "检查更新失败",
+            f"没能获取到最新版本信息：\n{msg}\n\n可以稍后再试，或直接打开发布页手动下载新版。",
+            link_text="打开发布页",
+            link_url=UPDATE_RELEASE_PAGE,
+        ).exec()
+
+    def _open_release_page(self, url: str = "") -> None:
+        self.quiet_t = 0.0
+        QDesktopServices.openUrl(QUrl(url or UPDATE_RELEASE_PAGE))
+
+    def _prompt_update(self, info: UpdateInfo, silent: bool) -> None:
+        can_auto = bool(getattr(sys, "frozen", False)) and sys.platform == "win32"
+        dlg = UpdateDialog(info, can_auto)
+        dlg.exec()
+        choice = dlg.choice
+        if choice == "manual":
+            self._open_release_page(info.html_url)
+            return
+        if choice != "update":
+            if silent:
+                # 自动检查时点了“稍后再说”：这个版本不再主动打扰，直到出现更新的版本
+                self.update_skip = info.version
+                self._save_settings()
+            return
+        if not can_auto or not info.download_url:
+            self._open_release_page(info.html_url)
+            return
+        target = Path(sys.executable).resolve()
+        if not _dir_writable(target.parent):
+            NoticeDialog(
+                "无法自动更新",
+                "桌宠所在的文件夹没有写入权限（可能放在 Program Files 等受保护位置）。\n"
+                "请把 exe 移到普通文件夹后再更新，或打开发布页手动下载新版替换。",
+                link_text="打开发布页",
+                link_url=info.html_url or UPDATE_RELEASE_PAGE,
+            ).exec()
+            return
+        dest = app_data_dir() / "update" / f"MsStrangerPet-{info.version}.exe"
+        dld = DownloadDialog(info, dest)
+        ok = dld.exec() == QDialog.Accepted
+        downloaded = dld.downloaded
+        if ok and downloaded:
+            self._apply_downloaded_update(Path(downloaded))
+
+    def _apply_downloaded_update(self, new_exe: Path) -> None:
+        """启动“更新器”（刚下载的新 exe），然后自己退出，让它替换并重启。"""
+        target = Path(sys.executable).resolve()
+        try:
+            subprocess.Popen(
+                [str(new_exe), UPDATER_FLAG, "--pid", str(os.getpid()), "--target", str(target)],
+                cwd=str(new_exe.parent),
+                close_fds=True,
+            )
+        except OSError as e:
+            _update_log(f"ui: spawn updater failed {e!r}")
+            self.say("更新程序没能启动……稍后再试试吧。", force=True)
+            return
+        _update_log("ui: updater spawned, quitting old version")
+        self.quiet_t = 0.0
+        QTimer.singleShot(250, self, self._quit)
+
+    def _consume_update_markers(self) -> None:
+        """启动后处理更新器留下的标记：更新完成 → 冒个泡；更新失败 → 说明原因。"""
+        data_dir = app_data_dir()
+        done = data_dir / "updated_to.txt"
+        err = data_dir / "update_error.txt"
+        if done.is_file():
+            ver = ""
+            try:
+                ver = done.read_text(encoding="utf-8").strip() or VERSION
+                done.unlink()
+            except OSError:
+                pass
+            if ver:
+                self.quiet_t = 0.0
+                self.say(random.choice(UPDATE_DONE_LINES).format(ver=ver), force=True)
+                self._notify("无名者 · 桌宠", f"已更新到 v{ver}")
+                return
+        if err.is_file():
+            msg = ""
+            try:
+                msg = err.read_text(encoding="utf-8").strip()
+                err.unlink()
+            except OSError:
+                pass
+            if msg:
+                NoticeDialog(
+                    "自动更新没有完成",
+                    f"上次自动更新没能成功：\n{msg}\n\n旧版本还在，你的设置也没有丢。"
+                    "可以打开发布页手动下载新版，覆盖旧文件后重启即可。",
+                    link_text="打开发布页",
+                    link_url=UPDATE_RELEASE_PAGE,
+                ).exec()
+
     def _quit(self) -> None:
         self._quitting = True
         self._save_settings()
+        th = self._check_thread
+        if th is not None and th.isRunning():
+            th.wait(1200)          # 别在线程还没结束时就把程序关了
         QApplication.instance().quit()
 
     # =====================================================================
@@ -2111,6 +3002,7 @@ class DesktopPet(QWidget):
         act_through.setChecked(self.click_through)
         act_through.toggled.connect(self._set_click_through)
         menu.addSeparator()
+        menu.addAction("检查更新…").triggered.connect(lambda: self._check_update(False))
         menu.addAction("退出").triggered.connect(self._quit)
 
     def _update_tray_tooltip(self) -> None:
@@ -2210,6 +3102,9 @@ class DesktopPet(QWidget):
         self.settings.setValue("stat_pet", self.stat_pet)
         self.settings.setValue("stat_drag", self.stat_drag)
         self.settings.setValue("stat_focus", self.stat_focus)
+        self.settings.setValue("update_auto", self.update_auto)
+        self.settings.setValue("update_skip_version", self.update_skip)
+        self.settings.setValue("update_last_check", self._update_last_check)
         self.settings.setValue("pos_x", self.x())
         try:
             scr = QGuiApplication.screenAt(self.geometry().center()) or QGuiApplication.primaryScreen()
@@ -2235,6 +3130,9 @@ class DesktopPet(QWidget):
 # 程序入口
 # ---------------------------------------------------------------------------
 def main() -> int:
+    # 以更新器身份启动：等旧桌宠退出 → 用自己替换旧 exe → 重启（不创建任何界面）
+    if UPDATER_FLAG in sys.argv:
+        return run_updater(sys.argv)
     app = QApplication(sys.argv)
     app.setApplicationDisplayName("无名者 · 桌宠")
     app.setQuitOnLastWindowClosed(False)      # 窗口隐藏后程序仍驻留托盘
